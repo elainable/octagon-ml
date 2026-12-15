@@ -1,0 +1,109 @@
+#module "./octagon_main.elc"
+
+#define GRID 128
+#define TAU 6.283185307179586
+
+// Viscous Burgers u_t + (u²/2)_x = nu·u_xx on a periodic [0, 2π), in finite volumes.
+struct Burgers
+{
+    double  nu;
+    double  t;
+    double  u[GRID];
+}
+
+// A random start: a drift plus three sine waves, the higher ones weaker.
+func Burgers::random(double nu, Rng* rng) -> Burgers
+{
+    Burgers self = Burgers { .nu = nu, .t = 0 };
+    double  dx = TAU / GRID;
+    double  drift = Rng::spread(rng, 0.3);
+
+    for (int i = 0; i < GRID; i++)
+    {
+        self.u[i] = drift;
+    }
+
+    for (int k = 1; k <= 3; k++)
+    {
+        double  amp = Rng::spread(rng, 1) / k;
+        double  phase = TAU * Rng::unit(rng);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            self.u[i] += amp * sin(k * i * dx + phase);
+        }
+    }
+
+    return self;
+}
+
+// Rusanov flux through the face between cells a and b: the average flux plus
+// just enough smearing that a shock does not ring.
+static func face_flux(double a, double b) -> double
+{
+    return 0.25 * (a * a + b * b) - 0.5 * fmax(fabs(a), fabs(b)) * (b - a);
+}
+
+// du/dt of every cell
+static func Burgers::rate(Burgers* self, double* u, double* out)
+{
+    double dx = TAU / GRID;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        double  left = u[(i + GRID - 1) % GRID];
+        double  right = u[(i + 1) % GRID];
+
+        out[i] = -(face_flux(u[i], right) - face_flux(left, u[i])) / dx + self.nu * (right - 2 * u[i] + left) / (dx * dx);
+    }
+}
+
+// Moves on by time, in substeps small enough to stay stable (Heun's method).
+func Burgers::advance(Burgers* self, double time)
+{
+    double  dx = TAU / GRID;
+    double  end = self.t + time;
+    double  k1[GRID];
+    double  k2[GRID];
+    double  mid[GRID];
+
+    while (self.t < end)
+    {
+        double fastest = 0.000001;
+
+        for (int i = 0; i < GRID; i++)
+        {
+            fastest = fmax(fastest, fabs(self.u[i]));
+        }
+
+        double h = fmin(fmin(0.4 * dx / fastest, 0.25 * dx * dx / self.nu), end - self.t);
+
+        Burgers::rate(self, self.u, k1);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            mid[i] = self.u[i] + h * k1[i];
+        }
+
+        Burgers::rate(self, mid, k2);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            self.u[i] = 0.5 * (self.u[i] + mid[i] + h * k2[i]);
+        }
+
+        self.t += h;
+    }
+}
+
+func Burgers::mass(Burgers* self) -> double
+{
+    double sum = 0;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        sum += self.u[i];
+    }
+
+    return sum * TAU / GRID;
+}

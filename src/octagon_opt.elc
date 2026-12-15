@@ -1,0 +1,153 @@
+#module "./octagon_main.elc"
+
+#define F_HIDDEN 8
+
+// B, C, ...: a fighter, the whole training recipe. The optimizer is Adam's
+// step plus a correction f(adam direction, scaled gradient), a
+// 2 -> F_HIDDEN -> 1 softsign MLP; its learning rate moves from a start to an
+// end value over the run (the game plan). act is A's activation.
+// Only doubles, so Opt::flat can hand it to another optimizer as one array.
+struct Opt
+{
+    double  w1[F_HIDDEN][2];
+    double  w2[F_HIDDEN];
+    double  log_lr;     // the learning rate starts at lr · e^log_lr
+    double  log_lr_end; // and ends at lr · e^log_lr_end
+    Act     act;
+}
+
+// how many doubles an Opt is, and how many of them are the optimizer
+#define OPT_WEIGHTS (3 * F_HIDDEN + 4)
+#define OPT_CORE (3 * F_HIDDEN + 2)
+
+// Adam's running averages for n weights, and how far into its run it is.
+struct Moments
+{
+    int     n;
+    int     step;
+    int     total;      // steps in the whole run; 0 when not known
+    double* m;
+    double* v;
+}
+
+func Moments::new(int n) -> Moments
+{
+    Moments self = Moments {
+        .n = n,
+        .m = Mem::alloc::<double>(n),
+        .v = Mem::alloc::<double>(n),
+    };
+
+    Moments::reset(&self);
+
+    return self;
+}
+
+func Moments::reset(Moments* self)
+{
+    self.step = 0;
+    memset(self.m, 0, sizeof(double) * self.n);
+    memset(self.v, 0, sizeof(double) * self.n);
+}
+
+func Moments::free(Moments* self)
+{
+    Mem::free(self.m);
+    Mem::free(self.v);
+}
+
+// Plain Adam: f is 0 while w2 is 0. w1 is random because with both layers
+// at 0, no small change of the weights moves f.
+func Opt::adam(Rng* rng) -> Opt
+{
+    Opt self = Opt {};
+
+    self.act = Act::plain();
+
+    for (int k = 0; k < F_HIDDEN; k++)
+    {
+        self.w1[k][0] = Rng::spread(rng, 1);
+        self.w1[k][1] = Rng::spread(rng, 1);
+    }
+
+    return self;
+}
+
+// lr scale over a run: start and end the same, so no game plan
+func Opt::set_lr(Opt* self, double scale)
+{
+    self.log_lr = log(scale);
+    self.log_lr_end = self.log_lr;
+}
+
+func Opt::flat(Opt* self) -> Slice<double>
+{
+    return Slice::of((double*)self, (int)(sizeof(Opt) / sizeof(double)));
+}
+
+// tanh's shape at a fraction of its cost; tanh here took a third of the run.
+static func softsign(double x) -> double
+{
+    return x / (1 + fabs(x));
+}
+
+// One step on w. f has no biases, so f(0, 0) = 0: a bias would keep pushing
+// w where the gradient is 0, and A would stall.
+func Opt::step(Opt* self, Moments* st, Slice<double> w, Slice<double> grad, double lr)
+{
+    Opt::step_tracked(self, st, w, grad, lr, 0);
+}
+
+// Opt::step that also adds, for every weight i of w, how its update moved
+// with each of self's weights: moved[i * OPT_WEIGHTS + j] += d update_i / d self_j.
+// moved may be 0.
+func Opt::step_tracked(Opt* self, Moments* st, Slice<double> w, Slice<double> grad, double lr, double* moved)
+{
+    double  b1 = 0.9;
+    double  b2 = 0.999;
+
+    st.step++;
+
+    double  c1 = 1 - pow(b1, st.step);
+    double  c2 = 1 - pow(b2, st.step);
+    double  progress = st.total > 0 ? (double)(st.step - 1) / st.total : 0;
+    double  rate = lr * exp(self.log_lr + (self.log_lr_end - self.log_lr) * progress);
+
+    for (int i = 0; i < st.n; i++)
+    {
+        st.m[i] = b1 * st.m[i] + (1 - b1) * grad[i];
+        st.v[i] = b2 * st.v[i] + (1 - b2) * grad[i] * grad[i];
+
+        double  scale = sqrt(st.v[i] / c2) + 0.00000001;
+        double  dir = st.m[i] / c1 / scale;
+        double  g = grad[i] / scale;
+        double  fix = 0;
+
+        for (int k = 0; k < F_HIDDEN; k++)
+        {
+            fix += self.w2[k] * softsign(self.w1[k][0] * dir + self.w1[k][1] * g);
+        }
+
+        double update = rate * (dir + fix);
+
+        if (moved)
+        {
+            double* d = moved + i * OPT_WEIGHTS;
+
+            for (int k = 0; k < F_HIDDEN; k++)
+            {
+                double  a = self.w1[k][0] * dir + self.w1[k][1] * g;
+                double  slope = 1 / ((1 + fabs(a)) * (1 + fabs(a)));
+
+                d[2 * k] += rate * self.w2[k] * slope * dir;
+                d[2 * k + 1] += rate * self.w2[k] * slope * g;
+                d[2 * F_HIDDEN + k] += rate * softsign(a);
+            }
+
+            d[3 * F_HIDDEN] += update * (1 - progress);
+            d[3 * F_HIDDEN + 1] += update * progress;
+        }
+
+        w[i] -= update;
+    }
+}

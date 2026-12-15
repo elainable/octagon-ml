@@ -1,0 +1,72 @@
+#module "./octagon_main.elc"
+
+#define MLP_FILE "build/flow_mlp.bin"
+#define LOCAL_FILE "build/flow_local.bin"
+
+enum PredictorKind
+{
+    Still,  // says nothing moves: the baseline
+    Mlp,    // MlpNet, the whole state at once
+    Local,  // LocalNet, one cell and its neighbors
+}
+
+// One way to predict the next frame.
+struct Predictor
+{
+    c_string    name;
+    PredictorKind   kind;
+    MlpNet*    mlp;
+    LocalNet*   local;
+}
+
+func Predictor::step(Predictor* self, double* now, double* next)
+{
+    MlpTrace   flow_tr;
+    LocalTrace  local_tr;
+
+    switch (self.kind)
+    {
+        case PredictorKind::Still:
+            memcpy(next, now, sizeof(double) * CELLS);
+            break;
+        case PredictorKind::Mlp:
+            MlpNet::forward(self.mlp, now, next, &flow_tr);
+            break;
+        case PredictorKind::Local:
+            LocalNet::forward(self.local, Act::plain(), now, next, &local_tr);
+            break;
+    }
+}
+
+func weights_save(c_string path, Slice<double> w)
+{
+    FILE* f = fopen(path, "wb");
+
+    if (!f)
+    {
+        printf("can't write %s\n", path);
+
+        return;
+    }
+
+    fwrite(w.data, sizeof(double), w.len, f);
+    fclose(f);
+}
+
+// 0 when the file is missing or of another size
+func weights_load(c_string path, Slice<double> w) -> int
+{
+    FILE* f = fopen(path, "rb");
+
+    if (!f)
+    {
+        return 0;
+    }
+
+    int got = (int)fread(w.data, sizeof(double), w.len, f);
+    int more = fgetc(f) != EOF;
+
+    fclose(f);
+
+    return got == w.len && !more;
+}

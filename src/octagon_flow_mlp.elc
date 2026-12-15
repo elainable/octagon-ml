@@ -1,0 +1,165 @@
+#module "./octagon_main.elc"
+
+#define FLOW_HIDDEN 64
+
+// A for the fluid: the state now -> the state FRAME_DT later, as now plus a
+// learned change. w3 starts at 0, so a new A says nothing moves.
+// Only doubles, so MlpNet::flat can hand it to an optimizer as one array.
+struct MlpNet
+{
+    double  w1[FLOW_HIDDEN][CELLS];
+    double  b1[FLOW_HIDDEN];
+    double  w2[FLOW_HIDDEN][FLOW_HIDDEN];
+    double  b2[FLOW_HIDDEN];
+    double  w3[CELLS][FLOW_HIDDEN];
+    double  b3[CELLS];
+}
+
+// What forward keeps for backward.
+struct MlpTrace
+{
+    double  h1[FLOW_HIDDEN];
+    double  h2[FLOW_HIDDEN];
+}
+
+func MlpNet::flat(MlpNet* self) -> Slice<double>
+{
+    return Slice::of((double*)self, (int)(sizeof(MlpNet) / sizeof(double)));
+}
+
+func MlpNet::init(MlpNet* self, Rng* rng)
+{
+    *self = MlpNet {};
+
+    for (int i = 0; i < FLOW_HIDDEN; i++)
+    {
+        for (int j = 0; j < CELLS; j++)
+        {
+            self.w1[i][j] = Rng::spread(rng, sqrt(6.0 / (CELLS + FLOW_HIDDEN)));
+        }
+
+        for (int j = 0; j < FLOW_HIDDEN; j++)
+        {
+            self.w2[i][j] = Rng::spread(rng, sqrt(6.0 / (2 * FLOW_HIDDEN)));
+        }
+    }
+}
+
+func MlpNet::forward(MlpNet* self, double* now, double* next, MlpTrace* tr)
+{
+    for (int i = 0; i < FLOW_HIDDEN; i++)
+    {
+        double z = self.b1[i];
+
+        for (int j = 0; j < CELLS; j++)
+        {
+            z += self.w1[i][j] * now[j];
+        }
+
+        tr.h1[i] = tanh(z);
+    }
+
+    for (int i = 0; i < FLOW_HIDDEN; i++)
+    {
+        double z = self.b2[i];
+
+        for (int j = 0; j < FLOW_HIDDEN; j++)
+        {
+            z += self.w2[i][j] * tr.h1[j];
+        }
+
+        tr.h2[i] = tanh(z);
+    }
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        double change = self.b3[c];
+
+        for (int j = 0; j < FLOW_HIDDEN; j++)
+        {
+            change += self.w3[c][j] * tr.h2[j];
+        }
+
+        next[c] = now[c] + change;
+    }
+}
+
+// Adds to grad the gradient of one sample, given d loss / d next as dnext.
+func MlpNet::backward(MlpNet* self, double* now, MlpTrace* tr, double* dnext, MlpNet* grad)
+{
+    double dz2[FLOW_HIDDEN];
+    double dz1[FLOW_HIDDEN];
+
+    for (int j = 0; j < FLOW_HIDDEN; j++)
+    {
+        double dh2 = 0;
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            grad.w3[c][j] += dnext[c] * tr.h2[j];
+            dh2 += self.w3[c][j] * dnext[c];
+        }
+
+        dz2[j] = dh2 * (1 - tr.h2[j] * tr.h2[j]);
+    }
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        grad.b3[c] += dnext[c];
+    }
+
+    for (int j = 0; j < FLOW_HIDDEN; j++)
+    {
+        double dh1 = 0;
+
+        for (int i = 0; i < FLOW_HIDDEN; i++)
+        {
+            grad.w2[i][j] += dz2[i] * tr.h1[j];
+            dh1 += self.w2[i][j] * dz2[i];
+        }
+
+        dz1[j] = dh1 * (1 - tr.h1[j] * tr.h1[j]);
+        grad.b2[j] += dz2[j];
+    }
+
+    for (int i = 0; i < FLOW_HIDDEN; i++)
+    {
+        for (int j = 0; j < CELLS; j++)
+        {
+            grad.w1[i][j] += dz1[i] * now[j];
+        }
+
+        grad.b1[i] += dz1[i];
+    }
+}
+
+// Mean squared error of batch random frame pairs from set, with its gradient in grad.
+func MlpNet::loss(MlpNet* self, FlowSet* set, Rng* rng, int batch, MlpNet* grad) -> double
+{
+    double      loss = 0;
+    double      next[CELLS];
+    double      dnext[CELLS];
+    MlpTrace   tr;
+
+    *grad = MlpNet {};
+
+    for (int b = 0; b < batch; b++)
+    {
+        Flow*   run = &set.runs[Rng::next(rng) % set.count];
+        int     f = (int)(Rng::next(rng) % (FRAMES - 1));
+
+        MlpNet::forward(self, run.u[f], next, &tr);
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            double e = next[c] - run.u[f + 1][c];
+
+            loss += e * e / (CELLS * batch);
+            dnext[c] = 2 * e / (CELLS * batch);
+        }
+
+        MlpNet::backward(self, run.u[f], &tr, dnext, grad);
+    }
+
+    return loss;
+}

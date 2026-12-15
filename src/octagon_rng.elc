@@ -1,0 +1,40 @@
+#module "./octagon_main.elc"
+
+// xorshift64*: rand() keeps one hidden state, which threads would share.
+struct Rng
+{
+    unsigned long   s;
+}
+
+func Rng::new(long seed) -> Rng
+{
+    return Rng { .s = (unsigned long)seed * 6364136223846793005 + 1442695040888963407 };
+}
+
+func Rng::next(Rng* self) -> unsigned long
+{
+    self.s ^= self.s >> 12;
+    self.s ^= self.s << 25;
+    self.s ^= self.s >> 27;
+
+    return self.s * 2685821657736338717;
+}
+
+// in [0, 1)
+func Rng::unit(Rng* self) -> double
+{
+    return (Rng::next(self) >> 11) / 9007199254740992.0;
+}
+
+// in (-limit, limit)
+func Rng::spread(Rng* self, double limit) -> double
+{
+    return limit * (2 * Rng::unit(self) - 1);
+}
+
+func Rng::normal(Rng* self) -> double
+{
+    double u = 1 - Rng::unit(self);
+
+    return sqrt(-2 * log(u)) * cos(6.283185307179586 * Rng::unit(self));
+}

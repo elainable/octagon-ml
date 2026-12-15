@@ -1,0 +1,410 @@
+#module "./octagon_main.elc"
+
+#define MAX_WATCH_ARMS 5
+#define WATCH_SEED 100
+#define MAX_ROUNDS 256
+
+// One search the window follows, run on its own thread.
+struct WatchArm
+{
+    c_string    name;
+    Mode        mode;
+    double      meta_lr;
+    Color       color;
+    int         exact;
+    int         fresh;
+    int         plan;
+    int         coaches;
+    int         hard;
+    int         judged;
+    int         bold;
+    int         wide;       // drawn wide underneath, for an arm others often run on top of
+    Trial*      trial;
+    int         generations;
+    long        seed;
+    SearchLog   log;
+    Opt         champion;
+    double      unseen;
+    int         done;
+}
+
+static func watch_arm(void* arg) -> void*
+{
+    WatchArm*   arm = (WatchArm*)arg;
+    Search      search = Search::new(arm.trial, arm.meta_lr, arm.seed);
+
+    search.quiet = 1;
+    search.log = &arm.log;
+    search.exact = arm.exact;
+    search.fresh = arm.fresh;
+    search.plan = arm.plan;
+    search.coaches = arm.coaches;
+    search.hard = arm.hard;
+    search.judged = arm.judged;
+    search.bold = arm.bold;
+    Search::run(&search, arm.mode, arm.generations, &arm.champion);
+
+    double unseen = Trial::check(arm.trial, &arm.champion);
+
+    pthread_mutex_lock(&arm.log.lock);
+    arm.unseen = unseen;
+    arm.done = 1;
+    pthread_mutex_unlock(&arm.log.lock);
+
+    return 0;
+}
+
+// Round after round, each from a new seed: every arm's final scores.
+struct Rounds
+{
+    WatchArm*       arms;
+    int             arms_count;
+    pthread_mutex_t lock;
+    int             count;
+    double          seen[MAX_ROUNDS][MAX_WATCH_ARMS];
+    double          unseen[MAX_ROUNDS][MAX_WATCH_ARMS];
+}
+
+static func run_rounds(void* arg) -> void*
+{
+    Rounds*     self = (Rounds*)arg;
+    pthread_t   ids[MAX_WATCH_ARMS];
+
+    for (int round = 0; round < MAX_ROUNDS; round++)
+    {
+        for (int a = 0; a < self.arms_count; a++)
+        {
+            WatchArm* arm = &self.arms[a];
+
+            pthread_mutex_lock(&arm.log.lock);
+            arm.log.count = 0;
+            arm.done = 0;
+            arm.seed = WATCH_SEED + round;
+            pthread_mutex_unlock(&arm.log.lock);
+            pthread_create(&ids[a], 0, watch_arm, arm);
+        }
+
+        for (int a = 0; a < self.arms_count; a++)
+        {
+            pthread_join(ids[a], 0);
+        }
+
+        pthread_mutex_lock(&self.lock);
+
+        for (int a = 0; a < self.arms_count; a++)
+        {
+            int n = self.arms[a].log.count;
+
+            self.seen[round][a] = n > 0 ? self.arms[a].log.best[n - 1] : 0;
+            self.unseen[round][a] = self.arms[a].unseen;
+        }
+
+        self.count++;
+        pthread_mutex_unlock(&self.lock);
+    }
+
+    return 0;
+}
+
+// What the window reads of an arm, copied under its lock.
+struct ArmView
+{
+    int     count;
+    double  best[MAX_GENERATIONS];
+    Bout    won[MAX_GENERATIONS];
+    int     rung[MAX_GENERATIONS];
+    double  unseen;
+    int     done;
+}
+
+static func WatchArm::look(WatchArm* self, ArmView* out)
+{
+    pthread_mutex_lock(&self.log.lock);
+    out.count = self.log.count;
+    memcpy(out.best, self.log.best, sizeof(double) * out.count);
+    memcpy(out.won, self.log.won, sizeof(Bout) * out.count);
+    memcpy(out.rung, self.log.rung, sizeof(int) * out.count);
+    out.unseen = self.unseen;
+    out.done = self.done;
+    pthread_mutex_unlock(&self.log.lock);
+}
+
+// How much better than tuned Adam each champion got, generation by generation.
+// Up is better; a dot is a generation the challenger won.
+static func draw_progress(WatchArm* arms, ArmView* views, int count, int generations, double adam, Rectangle box)
+{
+    double top = 0.005;
+
+    double bottom = 0;
+
+    for (int a = 0; a < count; a++)
+    {
+        for (int g = 0; g < views[a].count; g++)
+        {
+            top = fmax(top, adam - views[a].best[g]);
+            bottom = fmin(bottom, adam - views[a].best[g]);
+        }
+    }
+
+    top *= 1.15;
+
+    // below tuned Adam shows too: a fresh champion can do worse on the fixed inits
+    double  sx = box.width / generations;
+    double  sy = box.height / (top - bottom);
+    double  floor_y = box.y + box.height + bottom * sy;
+
+    DrawRectangleRec(box, rgb(18, 18, 22));
+    line(box.x, floor_y, box.x + box.width, floor_y, 2, rgb(235, 235, 240));
+    DrawText("tuned Adam", (int)box.x + 6, (int)floor_y - 22, 16, rgb(235, 235, 240));
+    DrawText(TextFormat("+%.3f", top), (int)box.x + 6, (int)box.y + 6, 14, rgb(110, 110, 120));
+
+    for (int a = 0; a < count; a++)
+    {
+        double  last = 0;
+        double  x = box.x;
+
+        for (int g = 0; g < views[a].count; g++)
+        {
+            double  gain = adam - views[a].best[g];
+            double  nx = box.x + (g + 1) * sx;
+
+            line(x, floor_y - last * sy, nx, floor_y - gain * sy, arms[a].wide ? 8 : 3, arms[a].color);
+
+            // KO: a big dot, decision: a small one, overturned on the rematch: a ring
+            if (views[a].won[g] == Bout::KO)
+            {
+                DrawCircle((int)nx, (int)(floor_y - gain * sy), 7, arms[a].color);
+            }
+            else if (views[a].won[g] == Bout::Decision)
+            {
+                DrawCircle((int)nx, (int)(floor_y - gain * sy), 3, arms[a].color);
+            }
+            else if (views[a].won[g] == Bout::Overturned)
+            {
+                DrawCircleLines((int)nx, (int)(floor_y - gain * sy), 5, arms[a].color);
+            }
+
+            last = gain;
+            x = nx;
+        }
+    }
+
+    DrawText("generation", (int)(box.x + box.width) - 90, (int)floor_y + 6, 16, rgb(110, 110, 120));
+}
+
+// A stepping-down ladder's trainers as a tower: rung 0 is Adam, the lit one
+// is teaching now.
+static func draw_tower(WatchArm* arm, ArmView* view, Rectangle box)
+{
+    Color c = arm.color;
+
+    int     rung = view.count > 0 ? view.rung[view.count - 1] : 0;
+    int     highest = 0;
+    double  h = 34;
+
+    for (int g = 0; g < view.count; g++)
+    {
+        highest = highest > view.rung[g] ? highest : view.rung[g];
+    }
+
+    // the top few rungs around the one teaching, so a tall ladder still fits
+    int top = highest + 1;
+    int fits = (int)(box.height / (h + 6));
+    int low = top - fits + 1 > 0 ? top - fits + 1 : 0;
+
+    for (int r = low; r <= top; r++)
+    {
+        Rectangle step = Rectangle { .x = box.x, .y = box.y + box.height - (r - low + 1) * (h + 6), .width = box.width, .height = h };
+
+        DrawRectangleRec(step, r == rung ? c : rgb(30, 30, 36));
+        DrawText(r == 0 ? "rung 0: Adam" : (c_string)TextFormat("rung %d: a beaten champion", r), (int)step.x + 10, (int)step.y + 9, 16, r == rung ? rgb(12, 12, 15) : rgb(150, 150, 160));
+    }
+
+    DrawText(TextFormat("%s: who trains now  (tab: switch)", arm.name), (int)box.x, (int)box.y - 24, 18, c);
+
+    if (arm.mode == Mode::LadderGrow)
+    {
+        DrawText(TextFormat("challengers per generation now: %d", challengers_at(view.count + 1)), (int)box.x, (int)box.y, 16, rgb(200, 200, 205));
+    }
+}
+
+// the tower's last moves, newest first
+static func draw_events(ArmView* view, Rectangle box)
+{
+    int row = 0;
+
+    for (int g = view.count - 1; g >= 0 && row < 6; g--)
+    {
+        int     before = g > 0 ? view.rung[g - 1] : 0;
+        int     won = view.won[g] == Bout::KO || view.won[g] == Bout::Decision;
+        Color   c = won ? rgb(110, 220, 140) : rgb(230, 90, 90);
+
+        DrawText(TextFormat("gen %2d  %s  rung %d -> %d", g + 1, won ? "challenger won " : "challenger lost", before, view.rung[g]), (int)box.x, (int)box.y + row * 22, 16, c);
+        row++;
+    }
+}
+
+static func draw_legend(WatchArm* arms, ArmView* views, int count, double adam_unseen, Rectangle box)
+{
+    for (int a = 0; a < count; a++)
+    {
+        int     n = views[a].count;
+        double  y = box.y + a * 26;
+
+        DrawRectangle((int)box.x, (int)y + 4, 14, 14, arms[a].color);
+        DrawText(arms[a].name, (int)box.x + 22, (int)y, 18, arms[a].color);
+
+        if (views[a].done)
+        {
+            DrawText(TextFormat("unseen vs Adam %+.3f", views[a].unseen - adam_unseen), (int)box.x + 180, (int)y + 2, 16, rgb(200, 200, 205));
+        }
+        else
+        {
+            DrawText(TextFormat("generation %d", n), (int)box.x + 180, (int)y + 2, 16, rgb(150, 150, 160));
+        }
+    }
+}
+
+// Every arm against the first, round by round: a green dot when it found
+// the optimizer that did better on unseen inits, the real test.
+static func draw_tally(Rounds* rounds, WatchArm* arms, Rectangle box)
+{
+    pthread_mutex_lock(&rounds.lock);
+
+    int n = rounds.count;
+
+    DrawText(TextFormat("finished rounds: %d (each a new seed)", n), (int)box.x, (int)box.y, 18, rgb(220, 220, 225));
+
+    for (int a = 1; a < rounds.arms_count; a++)
+    {
+        int     wins_seen = 0;
+        int     wins_unseen = 0;
+        double  y = box.y + 28 + (a - 1) * 46;
+
+        for (int r = 0; r < n; r++)
+        {
+            int     beat = rounds.unseen[r][a] < rounds.unseen[r][0];
+            double  x = box.x + 5 + (r % 60) * 11;
+
+            wins_seen += rounds.seen[r][a] < rounds.seen[r][0];
+            wins_unseen += beat;
+            DrawCircle((int)x, (int)y + 30 + (r / 60) * 11, 4, beat ? rgb(110, 220, 140) : rgb(230, 90, 90));
+        }
+
+        DrawText(TextFormat("%s vs %s", arms[a].name, arms[0].name), (int)box.x, (int)y, 18, arms[a].color);
+        DrawText(TextFormat("unseen %d / %d   search %d / %d", wins_unseen, n, wins_seen, n), (int)box.x + 330, (int)y + 2, 16, rgb(200, 200, 205));
+    }
+
+    pthread_mutex_unlock(&rounds.lock);
+}
+
+static func steps_down(WatchArm* arm) -> int
+{
+    return arm.mode == Mode::LadderDown || arm.mode == Mode::LadderGrow;
+}
+
+// The arms of a set, in arms; gives how many. The first is what the others play against.
+static func watch_set(c_string set, WatchArm* arms) -> int
+{
+    if (strcmp(set, "ladder") == 0)
+    {
+        arms[0] = WatchArm { .name = "discard", .mode = Mode::Discard, .meta_lr = 0.08, .color = rgb(90, 170, 255) };
+        arms[1] = WatchArm { .name = "ladder", .mode = Mode::Ladder, .meta_lr = 0.02, .color = rgb(240, 110, 170), .wide = 1 };
+        arms[2] = WatchArm { .name = "ladder-down", .mode = Mode::LadderDown, .meta_lr = 0.02, .color = rgb(110, 220, 140) };
+        arms[3] = WatchArm { .name = "ladder-grow", .mode = Mode::LadderGrow, .meta_lr = 0.02, .color = rgb(250, 200, 90) };
+
+        return 4;
+    }
+
+    arms[0] = WatchArm { .name = "ES old", .mode = Mode::Discard, .meta_lr = 0.04, .color = rgb(90, 170, 255) };
+    arms[1] = WatchArm { .name = "ES all", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .color = rgb(190, 140, 255) };
+    arms[2] = WatchArm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
+    arms[3] = WatchArm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .color = rgb(240, 110, 170) };
+    arms[4] = WatchArm { .name = "2nd ldr-dn all", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1, .color = rgb(110, 220, 140) };
+
+    return 5;
+}
+
+// octagon watch [set] [generations] [horizon]: a bench drawn as it runs, a
+// new seed every round. set is full (the default) or ladder.
+func watch(c_string set, int generations, int horizon)
+{
+    FlowSet     train = FlowSet::make(200, 1, 0.01);
+    FlowSet     test = FlowSet::make(50, 100000, 0.01);
+    Trial       trial = Trial::flow(horizon, &train, &test);
+    double      adam_seen;
+    double      adam_unseen;
+
+    defer FlowSet::free(&train);
+    defer FlowSet::free(&test);
+
+    if (generations > MAX_GENERATIONS)
+    {
+        generations = MAX_GENERATIONS;
+    }
+
+    printf("tuning Adam's lr first...\n");
+    tune_adam(&trial, &adam_seen, &adam_unseen);
+
+    WatchArm*   arms = Mem::alloc::<WatchArm>(MAX_WATCH_ARMS);
+    ArmView*    views = Mem::alloc::<ArmView>(MAX_WATCH_ARMS);
+    int         count = watch_set(set, arms);
+    Rounds*     rounds = Mem::box(Rounds { .arms = arms, .arms_count = count });
+    pthread_t   runner;
+
+    for (int a = 0; a < count; a++)
+    {
+        arms[a].trial = &trial;
+        arms[a].generations = generations;
+        pthread_mutex_init(&arms[a].log.lock, 0);
+    }
+
+    pthread_mutex_init(&rounds.lock, 0);
+    pthread_create(&runner, 0, run_rounds, rounds);
+
+    SetTraceLogLevel(LOG_WARNING);
+    InitWindow(VIEW_W, VIEW_H, "octagon: watch");
+    SetTargetFPS(30);
+
+    int shown = count - 1;
+
+    while (!WindowShouldClose())
+    {
+        // tab: the next arm that steps down a ladder
+        if (IsKeyPressed(KEY_TAB))
+        {
+            for (int k = 1; k <= count; k++)
+            {
+                if (steps_down(&arms[(shown + k) % count]))
+                {
+                    shown = (shown + k) % count;
+                    break;
+                }
+            }
+        }
+
+        for (int a = 0; a < count; a++)
+        {
+            WatchArm::look(&arms[a], &views[a]);
+        }
+
+        BeginDrawing();
+        ClearBackground(rgb(12, 12, 15));
+        DrawText(TextFormat("%s bench: A = local net on the fluid, %d steps per A, tuned Adam lr %g", set, horizon, trial.lr), MARGIN, 14, 18, rgb(220, 220, 225));
+        draw_legend(arms, views, count, adam_unseen, Rectangle { .x = 830, .y = 570, .width = 400, .height = 140 });
+        draw_progress(arms, views, count, generations, adam_seen, Rectangle { .x = MARGIN, .y = 290, .width = 720, .height = VIEW_H - 350 });
+        if (steps_down(&arms[shown]))
+        {
+            draw_tower(&arms[shown], &views[shown], Rectangle { .x = 830, .y = 150, .width = VIEW_W - 830 - MARGIN, .height = 220 });
+            draw_events(&views[shown], Rectangle { .x = 830, .y = 390, .width = VIEW_W - 830 - MARGIN, .height = 170 });
+        }
+        draw_tally(rounds, arms, Rectangle { .x = MARGIN, .y = 46, .width = 0, .height = 0 });
+        DrawText("up: better than tuned Adam.  big dot: a KO,  small dot: a decision", MARGIN, VIEW_H - 30, 16, rgb(120, 120, 130));
+        EndDrawing();
+    }
+
+    CloseWindow();
+
+    // a search can't be stopped midway, so leave without waiting for it
+    exit(0);
+}

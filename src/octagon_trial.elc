@@ -1,0 +1,320 @@
+#module "./octagon_main.elc"
+
+enum TaskKind
+{
+    SpringTask,     // A solves the damped spring (PINN)
+    FlowTask,       // A learns the fluid from the simulator (LocalNet)
+}
+
+// Scores an optimizer by training A with it from a few fixed inits.
+// Lower is better. The same inits for everyone keep it fair.
+struct Trial
+{
+    TaskKind    task;
+    Spring      spring;
+    FlowSet*    train;
+    FlowSet*    test;
+    int         steps;
+    int         seeds;
+    long        first_seed;
+    long*       seed_list;  // when set, the inits are these instead of first_seed on
+    double      lr;
+    int         batch;
+}
+
+// the init of run s
+func Trial::seed_of(Trial* self, int s) -> long
+{
+    return self.seed_list ? self.seed_list[s] : self.first_seed + s;
+}
+
+func Trial::flow(int steps, FlowSet* train, FlowSet* test) -> Trial
+{
+    return Trial {
+        .task = TaskKind::FlowTask,
+        .train = train,
+        .test = test,
+        .steps = steps,
+        .seeds = 2,
+        .first_seed = 1000,
+        .lr = 0.001,
+        .batch = 8,
+    };
+}
+
+func Trial::spring(int steps) -> Trial
+{
+    return Trial {
+        .task = TaskKind::SpringTask,
+        .spring = Spring {
+            .omega = 12,
+            .zeta = 0.1,
+            .span = 1,
+            .points = 32,
+            .ic_weight = 1,
+        },
+        .steps = steps,
+        .seeds = 2,
+        .first_seed = 1000,
+        .lr = 0.001,
+    };
+}
+
+// The mean log10 loss over the second half: how far A gets.
+static func Trial::score_spring(Trial* self, Opt* opt) -> double
+{
+    SpringNet   net;
+    SpringNet   grad;
+    Moments     st = Moments::new(SpringNet::flat(&net).len);
+    double      sum = 0;
+
+    defer Moments::free(&st);
+
+    for (int s = 0; s < self.seeds; s++)
+    {
+        Rng rng = Rng::new(Trial::seed_of(self, s));
+
+        SpringNet::init(&net, &rng);
+        Moments::reset(&st);
+
+        for (int k = 0; k < self.steps; k++)
+        {
+            double loss = Spring::loss(&self.spring, &net, &grad);
+
+            // also catches NaN
+            if (!(loss < 1000000))
+            {
+                return 1000;
+            }
+
+            if (k >= self.steps / 2)
+            {
+                sum += log10(loss);
+            }
+
+            Opt::step(opt, &st, SpringNet::flat(&net), SpringNet::flat(&grad), self.lr);
+        }
+    }
+
+    return sum / (self.seeds * (self.steps - self.steps / 2));
+}
+
+// Trains the fluid's A from seed with opt, adding each step's log10
+// minibatch loss to sum. 0 when training blew up.
+static func Trial::train_flow(Trial* self, Opt* opt, long seed, LocalNet* net, double* sum) -> int
+{
+    LocalNet    grad;
+    Moments     st = Moments::new(LocalNet::flat(net).len);
+    Rng         rng = Rng::new(seed);
+
+    defer Moments::free(&st);
+
+    st.total = self.steps;
+    LocalNet::init(net, &rng);
+
+    for (int k = 0; k < self.steps; k++)
+    {
+        double loss = LocalNet::loss(net, opt.act, self.train, &rng, self.batch, &grad, 0);
+
+        // also catches NaN
+        if (!(loss < 1000000))
+        {
+            return 0;
+        }
+
+        *sum += log10(loss);
+        Opt::step(opt, &st, LocalNet::flat(net), LocalNet::flat(&grad), self.lr);
+    }
+
+    return 1;
+}
+
+// The mean log10 minibatch loss over the whole run: how fast A gets there
+// and how far it goes, both.
+static func Trial::score_flow(Trial* self, Opt* opt) -> double
+{
+    LocalNet    net;
+    double      sum = 0;
+
+    for (int s = 0; s < self.seeds; s++)
+    {
+        if (!Trial::train_flow(self, opt, Trial::seed_of(self, s), &net, &sum))
+        {
+            return 1000;
+        }
+    }
+
+    return sum / (self.seeds * self.steps);
+}
+
+// The fluid score's gradient over opt's weights, into out, so a coach can
+// learn from it the way A learns. To first order: each step's gradient of A
+// is held fixed, so w_t = w_0 - (updates so far) and only the updates depend
+// on opt. Only the last `window` steps' updates count (0: all of them): over
+// long stretches at a high lr this view points the wrong way.
+// Gives the score too, the same as Trial::score.
+func Trial::gradient(Trial* self, Opt* opt, int window, Opt* out) -> double
+{
+    LocalNet        net;
+    LocalNet        grad;
+    int             n = LocalNet::flat(&net).len;
+    Moments         st = Moments::new(n);
+    double*         moved = Mem::alloc::<double>(n * OPT_WEIGHTS);
+    Slice<double>   meta = Opt::flat(out);
+    double          sum = 0;
+
+    defer Moments::free(&st);
+    defer Mem::free(moved);
+
+    *out = Opt {};
+
+    for (int s = 0; s < self.seeds; s++)
+    {
+        Rng rng = Rng::new(Trial::seed_of(self, s));
+
+        LocalNet::init(&net, &rng);
+        Moments::reset(&st);
+        st.total = self.steps;
+        memset(moved, 0, sizeof(double) * n * OPT_WEIGHTS);
+
+        for (int k = 0; k < self.steps; k++)
+        {
+            Act             dact;
+            double          loss = LocalNet::loss(&net, opt.act, self.train, &rng, self.batch, &grad, &dact);
+            Slice<double>   g = LocalNet::flat(&grad);
+
+            if (window > 0 && k % window == 0)
+            {
+                memset(moved, 0, sizeof(double) * n * OPT_WEIGHTS);
+            }
+
+            // also catches NaN
+            if (!(loss < 1000000))
+            {
+                *out = Opt {};
+
+                return 1000;
+            }
+
+            sum += log10(loss);
+
+            // d log10(loss) / d opt = -(g · moved) / (loss · ln 10), averaged like the score
+            double share = 1 / (loss * log(10) * self.seeds * self.steps);
+
+            for (int j = 0; j < OPT_WEIGHTS; j++)
+            {
+                double dot = 0;
+
+                for (int i = 0; i < n; i++)
+                {
+                    dot += g[i] * moved[i * OPT_WEIGHTS + j];
+                }
+
+                meta[j] -= share * dot;
+            }
+
+            // act changes the loss directly, not through the updates
+            out.act.gain += share * dact.gain;
+            out.act.leak += share * dact.leak;
+
+            Opt::step_tracked(opt, &st, LocalNet::flat(&net), g, self.lr, moved);
+        }
+    }
+
+    return sum / (self.seeds * self.steps);
+}
+
+func Trial::score(Trial* self, Opt* opt) -> double
+{
+    if (self.task == TaskKind::FlowTask)
+    {
+        return Trial::score_flow(self, opt);
+    }
+
+    return Trial::score_spring(self, opt);
+}
+
+#define CHECK_SEEDS 4
+#define CHECK_FIRST_SEED 5000
+
+// The fluid's A after training, on test runs: log10 of the one-step MSE.
+static func Trial::test_error(Trial* self, LocalNet* net, Act act) -> double
+{
+    double      sum = 0;
+    double      next[CELLS];
+    LocalTrace  tr;
+
+    for (int r = 0; r < self.test.count; r++)
+    {
+        for (int f = 0; f + 1 < FRAMES; f++)
+        {
+            LocalNet::forward(net, act, self.test.runs[r].u[f], next, &tr);
+
+            for (int c = 0; c < CELLS; c++)
+            {
+                double e = next[c] - self.test.runs[r].u[f + 1][c];
+
+                sum += e * e;
+            }
+        }
+    }
+
+    return log10(sum / (self.test.count * (FRAMES - 1) * CELLS));
+}
+
+// How opt does from inits the search never used. For the fluid, A is then
+// measured on test runs, not on what it trained on. Lower is better.
+func Trial::check(Trial* self, Opt* opt) -> double
+{
+    Trial unseen = *self;
+
+    unseen.first_seed = CHECK_FIRST_SEED;
+    unseen.seed_list = 0;
+    unseen.seeds = CHECK_SEEDS;
+
+    if (self.task == TaskKind::SpringTask)
+    {
+        return Trial::score_spring(&unseen, opt);
+    }
+
+    LocalNet    net;
+    double      sum = 0;
+    double      unused = 0;
+
+    for (int s = 0; s < unseen.seeds; s++)
+    {
+        Trial::train_flow(&unseen, opt, unseen.first_seed + s, &net, &unused);
+        sum += Trial::test_error(self, &net, opt.act);
+    }
+
+    return sum / unseen.seeds;
+}
+
+// One long run from seed: the loss at count evenly spaced steps (the last
+// one included), and the trained A left in net.
+func Trial::curve(Trial* self, Opt* opt, long seed, SpringNet* net, double* marks, int count)
+{
+    SpringNet   grad;
+    Moments     st = Moments::new(SpringNet::flat(net).len);
+    Rng         rng = Rng::new(seed);
+    int         every = self.steps / (count - 1);
+
+    defer Moments::free(&st);
+
+    SpringNet::init(net, &rng);
+
+    for (int k = 0; k <= self.steps; k++)
+    {
+        double loss = Spring::loss(&self.spring, net, &grad);
+
+        if (k % every == 0)
+        {
+            marks[k / every] = loss;
+        }
+
+        if (k < self.steps)
+        {
+            Opt::step(opt, &st, SpringNet::flat(net), SpringNet::flat(&grad), self.lr);
+        }
+    }
+}

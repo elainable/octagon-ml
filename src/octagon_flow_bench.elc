@@ -1,0 +1,127 @@
+#module "./octagon_main.elc"
+
+#define TRAIN_BATCH 32
+#define TRAIN_LR 0.001
+
+static func train_mlp(MlpNet* net, FlowSet* set, int steps, Rng* rng)
+{
+    MlpNet*    grad = Mem::box(MlpNet {});
+    Opt         adam = Opt::adam(rng);
+    Moments     st = Moments::new(MlpNet::flat(net).len);
+    clock_t     start = clock();
+
+    defer Mem::free(grad);
+    defer Moments::free(&st);
+
+    MlpNet::init(net, rng);
+
+    for (int s = 0; s <= steps; s++)
+    {
+        double loss = MlpNet::loss(net, set, rng, TRAIN_BATCH, grad);
+
+        if (s % (steps / 5) == 0)
+        {
+            printf("  mlp   step %6d  train mse %.3e\n", s, loss);
+        }
+
+        Opt::step(&adam, &st, MlpNet::flat(net), MlpNet::flat(grad), TRAIN_LR);
+    }
+
+    printf("  mlp   %d weights, trained in %.2fs\n\n", MlpNet::flat(net).len, (double)(clock() - start) / CLOCKS_PER_SEC);
+}
+
+static func train_local(LocalNet* net, FlowSet* set, int steps, Rng* rng)
+{
+    LocalNet    grad;
+    Opt         adam = Opt::adam(rng);
+    Moments     st = Moments::new(LocalNet::flat(net).len);
+    clock_t     start = clock();
+
+    defer Moments::free(&st);
+
+    LocalNet::init(net, rng);
+
+    for (int s = 0; s <= steps; s++)
+    {
+        double loss = LocalNet::loss(net, Act::plain(), set, rng, TRAIN_BATCH, &grad, 0);
+
+        if (s % (steps / 5) == 0)
+        {
+            printf("  local step %6d  train mse %.3e\n", s, loss);
+        }
+
+        Opt::step(&adam, &st, LocalNet::flat(net), LocalNet::flat(&grad), TRAIN_LR);
+    }
+
+    printf("  local %d weights, trained in %.2fs\n\n", LocalNet::flat(net).len, (double)(clock() - start) / CLOCKS_PER_SEC);
+}
+
+#define HORIZONS 6
+#define MODELS 3
+
+// octagon flow [steps]: trains both As with Adam, saves them for `ladder race`,
+// and measures every model on runs none of them saw.
+func flow_bench(int steps)
+{
+    FlowSet     train = FlowSet::make(200, 1, 0.01);
+    FlowSet     test = FlowSet::make(50, 100000, 0.01);
+    Rng         rng = Rng::new(7);
+    MlpNet*    mlp = Mem::box(MlpNet {});
+    LocalNet*   local = Mem::box(LocalNet {});
+
+    defer FlowSet::free(&train);
+    defer FlowSet::free(&test);
+    defer Mem::free(mlp);
+    defer Mem::free(local);
+
+    printf("data: %d train runs, %d test runs, %d frames each\n\n", train.count, test.count, FRAMES);
+    train_mlp(mlp, &train, steps, &rng);
+    train_local(local, &train, steps, &rng);
+    weights_save(MLP_FILE, MlpNet::flat(mlp));
+    weights_save(LOCAL_FILE, LocalNet::flat(local));
+
+    Predictor models[MODELS] = {
+        Predictor { .name = "still", .kind = PredictorKind::Still },
+        Predictor { .name = "mlp", .kind = PredictorKind::Mlp, .mlp = mlp },
+        Predictor { .name = "local", .kind = PredictorKind::Local, .local = local },
+    };
+    int     horizons[HORIZONS] = { 1, 2, 5, 10, 20, 30 };
+    double  rolled[MODELS][HORIZONS];
+    double  next[CELLS];
+    double  u[CELLS];
+
+    memset(rolled, 0, sizeof(rolled));
+
+    for (int m = 0; m < MODELS; m++)
+    {
+        for (int r = 0; r < test.count; r++)
+        {
+            Flow*   run = &test.runs[r];
+            int     h = 0;
+
+            memcpy(u, run.u[0], sizeof(u));
+
+            // each step starts from the model's own last output, so errors pile up
+            for (int f = 1; f < FRAMES && h < HORIZONS; f++)
+            {
+                Predictor::step(&models[m], u, next);
+                memcpy(u, next, sizeof(u));
+
+                if (f == horizons[h])
+                {
+                    rolled[m][h] += rmse(u, run.u[f]) / test.count;
+                    h++;
+                }
+            }
+        }
+    }
+
+    printf("test RMSE, rolled out      still      mlp    local\n");
+
+    for (int h = 0; h < HORIZONS; h++)
+    {
+        printf("%2d steps (t=%.1f)        %7.4f  %7.4f  %7.4f\n", horizons[h], 0.1 * horizons[h], rolled[0][h], rolled[1][h], rolled[2][h]);
+    }
+
+    printf("\nsaved %s and %s for `ladder race`\n", MLP_FILE, LOCAL_FILE);
+}

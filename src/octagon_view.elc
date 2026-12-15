@@ -1,0 +1,164 @@
+#module "./octagon_main.elc"
+
+#define HISTORY 360
+
+// What the window shows: the live simulation and the history behind it.
+struct View
+{
+    Burgers     sim;
+    int         seed;
+    int         paused;
+    double      speed;      // simulated time per frame
+    double      scale;      // |u| that gets full color
+    Color*      pixels;     // HISTORY rows of GRID, newest first
+    Texture2D   waterfall;
+}
+
+static func View::restart(View* self)
+{
+    Rng rng = Rng::new(self.seed);
+
+    self.sim = Burgers::random(self.sim.nu, &rng);
+    self.scale = 0.000001;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        self.scale = fmax(self.scale, fabs(self.sim.u[i]));
+    }
+
+    for (int k = 0; k < GRID * HISTORY; k++)
+    {
+        self.pixels[k] = rgb(18, 18, 22);
+    }
+}
+
+// The history scrolls down one row and the newest state goes on top.
+static func View::record(View* self)
+{
+    memmove(self.pixels + GRID, self.pixels, sizeof(Color) * GRID * (HISTORY - 1));
+
+    for (int i = 0; i < GRID; i++)
+    {
+        self.pixels[i] = heat(self.sim.u[i], self.scale);
+    }
+
+    UpdateTexture(self.waterfall, self.pixels);
+}
+
+static func View::keys(View* self)
+{
+    if (IsKeyPressed(KEY_SPACE))
+    {
+        self.paused = !self.paused;
+    }
+
+    if (IsKeyPressed(KEY_R))
+    {
+        self.seed++;
+        View::restart(self);
+    }
+
+    if (IsKeyPressed(KEY_UP))
+    {
+        self.sim.nu *= 2;
+    }
+
+    if (IsKeyPressed(KEY_DOWN))
+    {
+        self.sim.nu = fmax(0.001, self.sim.nu / 2);
+    }
+
+    if (IsKeyPressed(KEY_RIGHT))
+    {
+        self.speed *= 1.5;
+    }
+
+    if (IsKeyPressed(KEY_LEFT))
+    {
+        self.speed /= 1.5;
+    }
+}
+
+static func View::draw_wave(View* self, Rectangle box)
+{
+    double  mid = box.y + box.height / 2;
+    double  px = box.height / 2 / (self.scale * 1.2);
+
+    DrawRectangleLinesEx(box, 1, rgb(50, 50, 58));
+    line(box.x, mid, box.x + box.width, mid, 1, rgb(50, 50, 58));
+
+    for (int i = 0; i < GRID; i++)
+    {
+        int     j = (i + 1) % GRID;
+        double  x0 = box.x + box.width * i / GRID;
+        double  x1 = box.x + box.width * (i + 1) / GRID;
+        Color   c = heat(0.5 * (self.sim.u[i] + self.sim.u[j]), self.scale);
+
+        // the wrap-around segment would cross the whole box
+        if (j == 0)
+        {
+            break;
+        }
+
+        line(x0, mid - self.sim.u[i] * px, x1, mid - self.sim.u[j] * px, 3, mix(c, rgb(240, 240, 240), 0.35));
+    }
+}
+
+static func View::draw_text(View* self)
+{
+    DrawText(TextFormat("t %.2f   nu %.4f   mass %+.5f   seed %d   speed %.3f%s", self.sim.t, self.sim.nu, Burgers::mass(&self.sim), self.seed, self.speed, self.paused ? "   paused" : ""), MARGIN, 18, 20, rgb(220, 220, 225));
+    DrawText("space pause   R new start   up/down viscosity   left/right speed", MARGIN, VIEW_H - 30, 18, rgb(120, 120, 130));
+    DrawText("u(x) now", MARGIN, 52, 16, rgb(120, 120, 130));
+    DrawText("history (newest on top)", MARGIN, 300, 16, rgb(120, 120, 130));
+}
+
+// octagon view [seed]: the simulator, live in a window.
+func view(int seed)
+{
+    View self = View {
+        .seed = seed,
+        .paused = 0,
+        .speed = 0.01,
+        .pixels = Mem::alloc::<Color>(GRID * HISTORY),
+    };
+
+    self.sim.nu = 0.01;
+    SetTraceLogLevel(LOG_WARNING);
+    InitWindow(VIEW_W, VIEW_H, "octagon: Burgers");
+    SetTargetFPS(60);
+
+    Image image = GenImageColor(GRID, HISTORY, rgb(18, 18, 22));
+
+    self.waterfall = LoadTextureFromImage(image);
+    UnloadImage(image);
+    SetTextureFilter(self.waterfall, TEXTURE_FILTER_BILINEAR);
+    View::restart(&self);
+
+    defer Mem::free(self.pixels);
+
+    Rectangle   wave = Rectangle { .x = MARGIN, .y = 72, .width = VIEW_W - 2 * MARGIN, .height = 220 };
+    Rectangle   fall = Rectangle { .x = MARGIN, .y = 320, .width = VIEW_W - 2 * MARGIN, .height = VIEW_H - 360 };
+    Rectangle   whole = Rectangle { .x = 0, .y = 0, .width = GRID, .height = HISTORY };
+
+    while (!WindowShouldClose())
+    {
+        View::keys(&self);
+
+        if (!self.paused)
+        {
+            Burgers::advance(&self.sim, self.speed);
+            View::record(&self);
+        }
+
+        BeginDrawing();
+        ClearBackground(rgb(12, 12, 15));
+        View::draw_wave(&self, wave);
+        DrawTexturePro(self.waterfall, whole, fall, Vector2 { .x = 0, .y = 0 }, 0, WHITE);
+        DrawRectangleLinesEx(fall, 1, rgb(50, 50, 58));
+        View::draw_text(&self);
+        EndDrawing();
+    }
+
+    UnloadTexture(self.waterfall);
+    CloseWindow();
+}

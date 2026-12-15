@@ -1,0 +1,312 @@
+#module "./octagon_main.elc"
+
+#inline {
+#include <immintrin.h>
+__m256d _ZGVdN4v_tanh(__m256d);
+}
+
+// tanh of n doubles (n a multiple of 4), four at a time with glibc's libmvec
+// (AVX2): tanh was over half of the run time
+static func tanh_all(double* in, double* out, int n)
+inline {
+    for (int i = 0; i < n; i += 4)
+    {
+        _mm256_storeu_pd(out + i, _ZGVdN4v_tanh(_mm256_loadu_pd(in + i)));
+    }
+}
+
+#define REACH 2
+#define LOCAL_IN (2 * REACH + 1)
+#define LOCAL_HIDDEN 16
+
+// A, the local way: one small net sees a cell and REACH neighbors on each side
+// and gives that cell's change. The same net at every cell, since the
+// equation is the same everywhere. w3 starts at 0, so a new one says nothing moves.
+struct LocalNet
+{
+    double  w1[LOCAL_HIDDEN][LOCAL_IN];
+    double  b1[LOCAL_HIDDEN];
+    double  w2[LOCAL_HIDDEN][LOCAL_HIDDEN];
+    double  b2[LOCAL_HIDDEN];
+    double  w3[LOCAL_HIDDEN];
+    double  b3;
+}
+
+// A's activation, act(z) = tanh(gain·z) + leak·z: an activation coach tunes
+// it. Act::plain() is tanh.
+struct Act
+{
+    double  gain;
+    double  leak;
+}
+
+func Act::plain() -> Act
+{
+    return Act { .gain = 1, .leak = 0 };
+}
+
+// What forward keeps for backward, unit by unit with the cells side by side:
+// every cell runs the same net, so a loop over the cells runs four at a time.
+struct LocalTrace
+{
+    double  in[LOCAL_IN][CELLS];
+    double  z1[LOCAL_HIDDEN][CELLS];
+    double  t1[LOCAL_HIDDEN][CELLS];   // tanh(gain·z), kept for the slope
+    double  h1[LOCAL_HIDDEN][CELLS];
+    double  z2[LOCAL_HIDDEN][CELLS];
+    double  t2[LOCAL_HIDDEN][CELLS];
+    double  h2[LOCAL_HIDDEN][CELLS];
+}
+
+func LocalNet::flat(LocalNet* self) -> Slice<double>
+{
+    return Slice::of((double*)self, (int)(sizeof(LocalNet) / sizeof(double)));
+}
+
+func LocalNet::init(LocalNet* self, Rng* rng)
+{
+    *self = LocalNet {};
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        for (int k = 0; k < LOCAL_IN; k++)
+        {
+            self.w1[i][k] = Rng::spread(rng, sqrt(6.0 / (LOCAL_IN + LOCAL_HIDDEN)));
+        }
+
+        for (int j = 0; j < LOCAL_HIDDEN; j++)
+        {
+            self.w2[i][j] = Rng::spread(rng, sqrt(6.0 / (2 * LOCAL_HIDDEN)));
+        }
+    }
+}
+
+func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, LocalTrace* tr)
+{
+    double gz[LOCAL_HIDDEN][CELLS];
+
+    for (int k = 0; k < LOCAL_IN; k++)
+    {
+        for (int c = 0; c < CELLS; c++)
+        {
+            tr.in[k][c] = now[(c + k - REACH + CELLS) % CELLS];
+        }
+    }
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        double* z = tr.z1[i];
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            z[c] = self.b1[i];
+        }
+
+        for (int k = 0; k < LOCAL_IN; k++)
+        {
+            for (int c = 0; c < CELLS; c++)
+            {
+                z[c] += self.w1[i][k] * tr.in[k][c];
+            }
+        }
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            gz[i][c] = act.gain * z[c];
+        }
+    }
+
+    tanh_all(&gz[0][0], &tr.t1[0][0], LOCAL_HIDDEN * CELLS);
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        for (int c = 0; c < CELLS; c++)
+        {
+            tr.h1[i][c] = tr.t1[i][c] + act.leak * tr.z1[i][c];
+        }
+    }
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        double* z = tr.z2[i];
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            z[c] = self.b2[i];
+        }
+
+        for (int j = 0; j < LOCAL_HIDDEN; j++)
+        {
+            for (int c = 0; c < CELLS; c++)
+            {
+                z[c] += self.w2[i][j] * tr.h1[j][c];
+            }
+        }
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            gz[i][c] = act.gain * z[c];
+        }
+    }
+
+    tanh_all(&gz[0][0], &tr.t2[0][0], LOCAL_HIDDEN * CELLS);
+
+    double change[CELLS];
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        change[c] = self.b3;
+    }
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        for (int c = 0; c < CELLS; c++)
+        {
+            tr.h2[i][c] = tr.t2[i][c] + act.leak * tr.z2[i][c];
+            change[c] += self.w3[i] * tr.h2[i][c];
+        }
+    }
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        next[c] = now[c] + change[c];
+    }
+}
+
+// act'(z), from the kept tanh(gain·z)
+static func slope(Act act, double t) -> double
+{
+    return act.gain * (1 - t * t) + act.leak;
+}
+
+// sum over the cells of a[c] · b[c]
+static func over_cells(double* a, double* b) -> double
+{
+    double sum = 0;
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        sum += a[c] * b[c];
+    }
+
+    return sum;
+}
+
+// Adds to grad the gradient of one state, given d loss / d next as dnext,
+// and to dact, when given, the gradient of act's knobs.
+func LocalNet::backward(LocalNet* self, Act act, LocalTrace* tr, double* dnext, LocalNet* grad, Act* dact)
+{
+    double dh[CELLS];
+    double dz2[LOCAL_HIDDEN][CELLS];
+    double dh1[LOCAL_HIDDEN][CELLS];
+    double dz1[CELLS];
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        grad.b3 += dnext[c];
+    }
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        for (int c = 0; c < CELLS; c++)
+        {
+            dh[c] = dnext[c] * self.w3[i];
+            dz2[i][c] = dh[c] * slope(act, tr.t2[i][c]);
+        }
+
+        grad.w3[i] += over_cells(dnext, tr.h2[i]);
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            grad.b2[i] += dz2[i][c];
+        }
+
+        if (dact)
+        {
+            for (int c = 0; c < CELLS; c++)
+            {
+                dact.gain += dh[c] * tr.z2[i][c] * (1 - tr.t2[i][c] * tr.t2[i][c]);
+                dact.leak += dh[c] * tr.z2[i][c];
+            }
+        }
+    }
+
+    memset(dh1, 0, sizeof(dh1));
+
+    for (int i = 0; i < LOCAL_HIDDEN; i++)
+    {
+        for (int j = 0; j < LOCAL_HIDDEN; j++)
+        {
+            grad.w2[i][j] += over_cells(dz2[i], tr.h1[j]);
+
+            for (int c = 0; c < CELLS; c++)
+            {
+                dh1[j][c] += self.w2[i][j] * dz2[i][c];
+            }
+        }
+    }
+
+    for (int j = 0; j < LOCAL_HIDDEN; j++)
+    {
+        for (int c = 0; c < CELLS; c++)
+        {
+            dz1[c] = dh1[j][c] * slope(act, tr.t1[j][c]);
+        }
+
+        if (dact)
+        {
+            for (int c = 0; c < CELLS; c++)
+            {
+                dact.gain += dh1[j][c] * tr.z1[j][c] * (1 - tr.t1[j][c] * tr.t1[j][c]);
+                dact.leak += dh1[j][c] * tr.z1[j][c];
+            }
+        }
+
+        for (int k = 0; k < LOCAL_IN; k++)
+        {
+            grad.w1[j][k] += over_cells(dz1, tr.in[k]);
+        }
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            grad.b1[j] += dz1[c];
+        }
+    }
+}
+
+// Mean squared error of batch random frame pairs from set, with its gradient
+// in grad and, when given, act's in dact.
+func LocalNet::loss(LocalNet* self, Act act, FlowSet* set, Rng* rng, int batch, LocalNet* grad, Act* dact) -> double
+{
+    double      loss = 0;
+    double      next[CELLS];
+    double      dnext[CELLS];
+    LocalTrace  tr;
+
+    *grad = LocalNet {};
+
+    if (dact)
+    {
+        *dact = Act { .gain = 0, .leak = 0 };
+    }
+
+    for (int b = 0; b < batch; b++)
+    {
+        Flow*   run = &set.runs[Rng::next(rng) % set.count];
+        int     f = (int)(Rng::next(rng) % (FRAMES - 1));
+
+        LocalNet::forward(self, act, run.u[f], next, &tr);
+
+        for (int c = 0; c < CELLS; c++)
+        {
+            double e = next[c] - run.u[f + 1][c];
+
+            loss += e * e / (CELLS * batch);
+            dnext[c] = 2 * e / (CELLS * batch);
+        }
+
+        LocalNet::backward(self, act, &tr, dnext, grad, dact);
+    }
+
+    return loss;
+}

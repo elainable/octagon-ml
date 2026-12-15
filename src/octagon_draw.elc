@@ -1,0 +1,33 @@
+#module "./octagon_main.elc"
+
+#define VIEW_W 1280
+#define VIEW_H 760
+#define MARGIN 60
+
+static func rgb(int r, int g, int b) -> Color
+{
+    return Color { .r = (unsigned char)r, .g = (unsigned char)g, .b = (unsigned char)b, .a = 255 };
+}
+
+static func mix(Color a, Color b, double t) -> Color
+{
+    return rgb((int)(a.r + (b.r - a.r) * t), (int)(a.g + (b.g - a.g) * t), (int)(a.b + (b.b - a.b) * t));
+}
+
+// warm for u > 0, cool for u < 0, the background at 0
+static func heat(double u, double scale) -> Color
+{
+    double v = fmax(-1, fmin(1, u / scale));
+
+    if (v >= 0)
+    {
+        return mix(rgb(18, 18, 22), rgb(255, 140, 90), v);
+    }
+
+    return mix(rgb(18, 18, 22), rgb(90, 170, 255), -v);
+}
+
+static func line(double x0, double y0, double x1, double y1, double width, Color c)
+{
+    DrawLineEx(Vector2 { .x = x0, .y = y0 }, Vector2 { .x = x1, .y = y1 }, width, c);
+}

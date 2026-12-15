@@ -1,0 +1,131 @@
+#module "./octagon_main.elc"
+
+#define HIDDEN 16
+
+// The physics problem: a damped spring u'' + 2·zeta·omega·u' + omega²·u = 0
+// from u(0) = 1, u'(0) = 0, checked at points spread evenly over [0, span].
+struct Spring
+{
+    double  omega;
+    double  zeta;
+    double  span;
+    int     points;
+    double  ic_weight;  // how much the initial condition counts next to the equation
+}
+
+// A, the network t -> u: tanh, two hidden layers.
+// Only doubles, so SpringNet::flat can hand it to an optimizer as one array.
+struct SpringNet
+{
+    double  w1[HIDDEN];
+    double  b1[HIDDEN];
+    double  w2[HIDDEN][HIDDEN];
+    double  b2[HIDDEN];
+    double  w3[HIDDEN];
+    double  b3;
+}
+
+// u with its first and second derivative in t; going back, their gradients.
+struct Jet
+{
+    double  u;
+    double  du;
+    double  ddu;
+}
+
+// What forward keeps for backward. d is d/dt, dd is d²/dt².
+struct Trace
+{
+    double  t;
+    double  h1[HIDDEN];
+    double  h1d[HIDDEN];
+    double  h1dd[HIDDEN];
+    double  z1d[HIDDEN];
+    double  h2[HIDDEN];
+    double  h2d[HIDDEN];
+    double  h2dd[HIDDEN];
+    double  z2d[HIDDEN];
+    double  z2dd[HIDDEN];
+}
+
+func Spring::exact(Spring* self, double t) -> double
+{
+    double  decay = self.zeta * self.omega;
+    double  wd = self.omega * sqrt(1 - self.zeta * self.zeta);
+
+    return exp(-decay * t) * (cos(wd * t) + decay / wd * sin(wd * t));
+}
+
+func SpringNet::flat(SpringNet* self) -> Slice<double>
+{
+    return Slice::of((double*)self, (int)(sizeof(SpringNet) / sizeof(double)));
+}
+
+// Xavier-uniform weights, zero biases.
+func SpringNet::init(SpringNet* self, Rng* rng)
+{
+    *self = SpringNet {};
+
+    for (int j = 0; j < HIDDEN; j++)
+    {
+        self.w1[j] = Rng::spread(rng, sqrt(6.0 / (1 + HIDDEN)));
+        self.w3[j] = Rng::spread(rng, sqrt(6.0 / (HIDDEN + 1)));
+    }
+
+    for (int i = 0; i < HIDDEN; i++)
+    {
+        for (int j = 0; j < HIDDEN; j++)
+        {
+            self.w2[i][j] = Rng::spread(rng, sqrt(6.0 / (2 * HIDDEN)));
+        }
+    }
+}
+
+// u, u', u'' at t. The derivatives go forward with the values (Taylor mode).
+func SpringNet::forward(SpringNet* self, double t, Trace* tr) -> Jet
+{
+    tr.t = t;
+
+    for (int j = 0; j < HIDDEN; j++)
+    {
+        double  zd = self.w1[j];
+        double  h = tanh(zd * t + self.b1[j]);
+        double  s = 1 - h * h;
+
+        tr.h1[j] = h;
+        tr.z1d[j] = zd;
+        tr.h1d[j] = s * zd;
+        tr.h1dd[j] = -2 * h * s * zd * zd;
+    }
+
+    Jet out = Jet { .u = self.b3, .du = 0, .ddu = 0 };
+
+    for (int i = 0; i < HIDDEN; i++)
+    {
+        double  z = self.b2[i];
+        double  zd = 0;
+        double  zdd = 0;
+
+        for (int j = 0; j < HIDDEN; j++)
+        {
+            z += self.w2[i][j] * tr.h1[j];
+            zd += self.w2[i][j] * tr.h1d[j];
+            zdd += self.w2[i][j] * tr.h1dd[j];
+        }
+
+        double  h = tanh(z);
+        double  s = 1 - h * h;
+
+        tr.h2[i] = h;
+        tr.z2d[i] = zd;
+        tr.z2dd[i] = zdd;
+        tr.h2d[i] = s * zd;
+        tr.h2dd[i] = s * zdd - 2 * h * s * zd * zd;
+
+        out.u += self.w3[i] * h;
+        out.du += self.w3[i] * tr.h2d[i];
+        out.ddu += self.w3[i] * tr.h2dd[i];
+    }
+
+    return out;
+}

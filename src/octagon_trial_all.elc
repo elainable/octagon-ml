@@ -1,0 +1,88 @@
+#module "./octagon_main.elc"
+
+// The work Trial::score_all shares out: each thread takes the next optimizer.
+struct ScoreJob
+{
+    Trial*          trial;
+    Opt*            opts;
+    long*           seeds;      // when set: opts[0] alone, one init each from here
+    double*         scores;
+    int             count;
+    int             next;
+    pthread_mutex_t lock;
+}
+
+static func score_worker(void* arg) -> void*
+{
+    ScoreJob* job = (ScoreJob*)arg;
+
+    while (1)
+    {
+        pthread_mutex_lock(&job.lock);
+
+        int i = job.next++;
+
+        pthread_mutex_unlock(&job.lock);
+
+        if (i >= job.count)
+        {
+            return 0;
+        }
+
+        if (job.seeds)
+        {
+            Trial one = *job.trial;
+
+            one.seed_list = &job.seeds[i];
+            one.seeds = 1;
+            job.scores[i] = Trial::score(&one, job.opts);
+        }
+        else
+        {
+            job.scores[i] = Trial::score(job.trial, &job.opts[i]);
+        }
+    }
+}
+
+#define MAX_THREADS 64
+
+// Scores count optimizers on all cores.
+func Trial::score_all(Trial* self, Opt* opts, double* scores, int count)
+{
+    ScoreJob job = ScoreJob { .trial = self, .opts = opts, .scores = scores, .count = count, .next = 0 };
+
+    ScoreJob::run(&job);
+}
+
+// Scores one optimizer from each of count inits alone, on all cores.
+func Trial::score_seeds(Trial* self, Opt* opt, long* seeds, double* scores, int count)
+{
+    ScoreJob job = ScoreJob { .trial = self, .opts = opt, .seeds = seeds, .scores = scores, .count = count, .next = 0 };
+
+    ScoreJob::run(&job);
+}
+
+static func ScoreJob::run(ScoreJob* job)
+{
+    int         threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    pthread_t   ids[MAX_THREADS];
+
+    if (threads > MAX_THREADS)
+    {
+        threads = MAX_THREADS;
+    }
+
+    pthread_mutex_init(&job.lock, 0);
+
+    for (int t = 0; t < threads; t++)
+    {
+        pthread_create(&ids[t], 0, score_worker, job);
+    }
+
+    for (int t = 0; t < threads; t++)
+    {
+        pthread_join(ids[t], 0);
+    }
+
+    pthread_mutex_destroy(&job.lock);
+}

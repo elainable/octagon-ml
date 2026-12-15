@@ -1,0 +1,82 @@
+#module "./octagon_main.elc"
+
+// Through h = tanh(z) with h' and h'', back to z, z', z''.
+static func tanh_back(double h, double zd, double zdd, Jet g) -> Jet
+{
+    double s = 1 - h * h;
+
+    return Jet {
+        .u = g.u * s - g.du * 2 * h * s * zd - g.ddu * (2 * h * s * zdd + 2 * zd * zd * s * (s - 2 * h * h)),
+        .du = g.du * s - g.ddu * 4 * h * s * zd,
+        .ddu = g.ddu * s,
+    };
+}
+
+// Adds to grad how each weight moves u, u', u'', weighted by g.
+func SpringNet::backward(SpringNet* self, Trace* tr, Jet g, SpringNet* grad)
+{
+    Jet gz2[HIDDEN];
+
+    grad.b3 += g.u;
+
+    for (int i = 0; i < HIDDEN; i++)
+    {
+        double w3 = self.w3[i];
+
+        grad.w3[i] += g.u * tr.h2[i] + g.du * tr.h2d[i] + g.ddu * tr.h2dd[i];
+        gz2[i] = tanh_back(tr.h2[i], tr.z2d[i], tr.z2dd[i], Jet { .u = w3 * g.u, .du = w3 * g.du, .ddu = w3 * g.ddu });
+        grad.b2[i] += gz2[i].u;
+    }
+
+    for (int j = 0; j < HIDDEN; j++)
+    {
+        Jet gh1 = Jet { .u = 0, .du = 0, .ddu = 0 };
+
+        for (int i = 0; i < HIDDEN; i++)
+        {
+            double w2 = self.w2[i][j];
+
+            grad.w2[i][j] += gz2[i].u * tr.h1[j] + gz2[i].du * tr.h1d[j] + gz2[i].ddu * tr.h1dd[j];
+            gh1.u += w2 * gz2[i].u;
+            gh1.du += w2 * gz2[i].du;
+            gh1.ddu += w2 * gz2[i].ddu;
+        }
+
+        // z1'' is 0: the first layer's input t is linear
+        Jet gz1 = tanh_back(tr.h1[j], tr.z1d[j], 0, gh1);
+
+        grad.w1[j] += gz1.u * tr.t + gz1.du;
+        grad.b1[j] += gz1.u;
+    }
+}
+
+// Mean squared residual plus the initial condition, with its gradient in grad.
+// The residual is divided by omega² so u, u', u'' weigh alike.
+func Spring::loss(Spring* self, SpringNet* net, SpringNet* grad) -> double
+{
+    double  loss = 0;
+    double  ww = self.omega * self.omega;
+    Trace   tr;
+
+    *grad = SpringNet {};
+
+    for (int k = 0; k < self.points; k++)
+    {
+        Jet     j = SpringNet::forward(net, self.span * k / (self.points - 1), &tr);
+        double  r = (j.ddu + 2 * self.zeta * self.omega * j.du + ww * j.u) / ww;
+        double  c = 2 * r / self.points;
+
+        loss += r * r / self.points;
+        SpringNet::backward(net, &tr, Jet { .u = c, .du = c * 2 * self.zeta / self.omega, .ddu = c / ww }, grad);
+    }
+
+    Jet     j0 = SpringNet::forward(net, 0, &tr);
+    double  e0 = j0.u - 1;
+    double  e1 = j0.du / self.omega;
+    double  lw = self.ic_weight;
+
+    loss += lw * (e0 * e0 + e1 * e1);
+    SpringNet::backward(net, &tr, Jet { .u = 2 * lw * e0, .du = 2 * lw * e1 / self.omega, .ddu = 0 }, grad);
+
+    return loss;
+}

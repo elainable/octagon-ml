@@ -1,0 +1,70 @@
+#module "./octagon_main.elc"
+
+// exact as '.', A as '*', '#' where they meet
+static func plot(Spring* spring, SpringNet* net)
+{
+    char    rows[21][61];
+    Trace   tr;
+
+    memset(rows, ' ', sizeof(rows));
+
+    for (int x = 0; x < 60; x++)
+    {
+        double  t = spring.span * x / 59;
+        int     exact = (int)round((1 - Spring::exact(spring, t)) * 10);
+        int     model = (int)round((1 - SpringNet::forward(net, t, &tr).u) * 10);
+
+        if (exact >= 0 && exact <= 20)
+        {
+            rows[exact][x] = '.';
+        }
+
+        if (model >= 0 && model <= 20)
+        {
+            rows[model][x] = model == exact ? '#' : '*';
+        }
+    }
+
+    for (int y = 0; y <= 20; y++)
+    {
+        rows[y][60] = 0;
+        printf("%5.1f |%s\n", 1 - y / 10.0, rows[y]);
+    }
+}
+
+#define MARKS 11
+
+// One discard and one ladder search, then all three optimizers on a longer
+// run from an init the searches never saw.
+func demo(int generations, int horizon)
+{
+    double  start = (double)time(0);
+    Trial   trial = Trial::spring(horizon);
+    Search  search = Search::new(&trial, 0.02, 7);
+    Rng     rng = Rng::new(search.seed);
+    Opt     adam = Opt::adam(&rng);
+    Opt     discard;
+    Opt     ladder;
+
+    Search::run(&search, Mode::Discard, generations, &discard);
+    Search::run(&search, Mode::Ladder, generations, &ladder);
+
+    Trial       test = trial;
+    SpringNet   net;
+    double      marks[3][MARKS];
+
+    test.steps = 10000;
+    Trial::curve(&test, &adam, 1, &net, marks[0], MARKS);
+    Trial::curve(&test, &discard, 1, &net, marks[1], MARKS);
+    Trial::curve(&test, &ladder, 1, &net, marks[2], MARKS);
+
+    printf("\n  step       Adam    discard     ladder\n");
+
+    for (int i = 0; i < MARKS; i++)
+    {
+        printf("%6d  %.3e  %.3e  %.3e\n", i * test.steps / (MARKS - 1), marks[0][i], marks[1][i], marks[2][i]);
+    }
+
+    printf("\n%.0fs. ladder's A after %d steps:\n\n", (double)time(0) - start, test.steps);
+    plot(&test.spring, &net);
+}

@@ -1,0 +1,600 @@
+#module "./octagon_main.elc"
+
+enum Mode
+{
+    Discard,    // the trainer is always Adam
+    Ladder,     // a beaten champion becomes the trainer
+    LadderLr,   // the trainer takes only the beaten champion's lr scale
+    LadderF,    // the trainer takes only the beaten champion's correction f
+    LadderDown, // as Ladder, but a trainer whose challenger loses steps back down
+    LadderGrow, // as LadderDown, with 1, 2, 4, 8 challengers as generations pass
+}
+
+func Mode::name(Mode self) -> c_string
+{
+    switch (self)
+    {
+        case Mode::Discard:
+            return "discard";
+        case Mode::Ladder:
+            return "ladder";
+        case Mode::LadderLr:
+            return "ladder-lr";
+        case Mode::LadderF:
+            return "ladder-f";
+        case Mode::LadderDown:
+            return "ladder-down";
+        case Mode::LadderGrow:
+            return "ladder-grow";
+    }
+
+    return "?";
+}
+
+// What a beaten champion hands up to the trainer. LadderDown keeps a stack
+// instead: see Search::run.
+static func promote(Mode mode, Opt* trainer, Opt* beaten)
+{
+    switch (mode)
+    {
+        case Mode::Discard:
+        case Mode::LadderDown:
+        case Mode::LadderGrow:
+            break;
+        case Mode::Ladder:
+            *trainer = *beaten;
+            break;
+        case Mode::LadderLr:
+            trainer.log_lr = beaten.log_lr;
+            trainer.log_lr_end = beaten.log_lr_end;
+            break;
+        case Mode::LadderF:
+            memcpy(trainer.w1, beaten.w1, sizeof(beaten.w1));
+            memcpy(trainer.w2, beaten.w2, sizeof(beaten.w2));
+            break;
+    }
+}
+
+#define MAX_GENERATIONS 256
+
+enum Bout
+{
+    Lost,
+    KO,         // won by more than the KO margin
+    Decision,   // won by less, and the rematch too (or no rematch was asked)
+    Overturned, // won by less, then lost the rematch
+}
+
+// A search's generations as they happen, for a window to read from another thread.
+struct SearchLog
+{
+    pthread_mutex_t lock;
+    int             count;
+    double          best[MAX_GENERATIONS];  // the champion's score on the trial's fixed inits
+    Bout            won[MAX_GENERATIONS];   // how the challenger did
+    int             rung[MAX_GENERATIONS];
+}
+
+func SearchLog::add(SearchLog* self, double best, Bout won, int rung)
+{
+    pthread_mutex_lock(&self.lock);
+
+    if (self.count < MAX_GENERATIONS)
+    {
+        self.best[self.count] = best;
+        self.won[self.count] = won;
+        self.rung[self.count] = rung;
+        self.count++;
+    }
+
+    pthread_mutex_unlock(&self.lock);
+}
+
+// Looks for a better optimizer. Each generation the trainer takes one step on
+// a clone of the champion, and the clone challenges the champion.
+struct Search
+{
+    Trial*  trial;
+    int     pairs;      // noise pairs per ES gradient
+    double  sigma;      // ES noise size
+    double  meta_lr;
+    long    seed;
+    int     quiet;
+    int     exact;      // the coach is a second: it gets Trial::gradient, the kind of signal A gets, not ES
+    int     window;     // the second looks at this many recent steps
+    int     fresh;      // new sparring partners (A inits) every generation, not the same few
+    int     plan;       // the fighter may change its game plan: lr at the end apart from the start
+    int     coaches;    // an activation coach tunes A's activation beside the optimizer's coach
+    int     hard;       // with fresh partners: pick the ones the champion struggles with most
+    int     judged;     // with fresh partners: a win by decision needs a rematch, a KO does not
+    double  ko_margin;  // a win by more than this (log10 score) is a KO
+    int     bold;       // every win takes the title; a KO makes the next steps bolder
+    SearchLog* log;     // every generation goes here too, when set
+}
+
+func Search::new(Trial* trial, double meta_lr, long seed) -> Search
+{
+    return Search {
+        .trial = trial,
+        .pairs = 8,
+        .sigma = 0.05,
+        .meta_lr = meta_lr,
+        .seed = seed,
+        .quiet = 0,
+        .exact = 0,
+        .window = 20,
+        .fresh = 0,
+        .plan = 0,
+        .coaches = 0,
+        .hard = 0,
+        .judged = 0,
+        .ko_margin = 0.01,
+        .bold = 0,
+        .log = 0,
+    };
+}
+
+// Keeps what this search may not change as it is: without a game plan the
+// end lr moves with the start lr; without an activation coach act stays.
+static func Search::hold(Search* self, Opt* o, Opt* base)
+{
+    if (!self.plan)
+    {
+        o.log_lr_end = o.log_lr - base.log_lr + base.log_lr_end;
+    }
+
+    if (!self.coaches)
+    {
+        o.act = base.act;
+    }
+}
+
+// The same for a gradient: a held start and end lr are one knob.
+static func Search::hold_grad(Search* self, Opt* g)
+{
+    if (!self.plan)
+    {
+        g.log_lr += g.log_lr_end;
+        g.log_lr_end = 0;
+    }
+
+    if (!self.coaches)
+    {
+        g.act = Act { .gain = 0, .leak = 0 };
+    }
+}
+
+// The score's gradient at `at`, from pairs of opposite noise (ES).
+static func es_gradient(Search* self, Rng* rng, Opt* at, Opt* grad)
+{
+    Opt*            noise = Mem::alloc::<Opt>(self.pairs);
+    Opt*            opts = Mem::alloc::<Opt>(2 * self.pairs);
+    double*         scores = Mem::alloc::<double>(2 * self.pairs);
+    Slice<double>   base = Opt::flat(at);
+
+    defer Mem::free(noise);
+    defer Mem::free(opts);
+    defer Mem::free(scores);
+
+    for (int p = 0; p < self.pairs; p++)
+    {
+        Slice<double>   e = Opt::flat(&noise[p]);
+        Slice<double>   plus = Opt::flat(&opts[2 * p]);
+        Slice<double>   minus = Opt::flat(&opts[2 * p + 1]);
+
+        for (int k = 0; k < e.len; k++)
+        {
+            e[k] = Rng::normal(rng);
+            plus[k] = base[k] + self.sigma * e[k];
+            minus[k] = base[k] - self.sigma * e[k];
+        }
+
+        Search::hold(self, &opts[2 * p], at);
+        Search::hold(self, &opts[2 * p + 1], at);
+
+        // what hold kept still was not tried, so it gets no share of the gradient
+        if (!self.plan)
+        {
+            noise[p].log_lr_end = 0;
+        }
+
+        if (!self.coaches)
+        {
+            noise[p].act = Act { .gain = 0, .leak = 0 };
+        }
+    }
+
+    Trial::score_all(self.trial, opts, scores, 2 * self.pairs);
+    *grad = Opt {};
+
+    Slice<double> g = Opt::flat(grad);
+
+    for (int p = 0; p < self.pairs; p++)
+    {
+        Slice<double>   e = Opt::flat(&noise[p]);
+        double          d = (scores[2 * p] - scores[2 * p + 1]) / (2 * self.sigma * self.pairs);
+
+        for (int k = 0; k < g.len; k++)
+        {
+            g[k] += d * e[k];
+        }
+    }
+}
+
+#define MAX_RUNGS 64
+#define MAX_CHALLENGERS 8
+
+// Generation g (from 1) gets the largest power of two not above g, up to MAX_CHALLENGERS.
+static func challengers_at(int gen) -> int
+{
+    int k = 1;
+
+    while (k * 2 <= gen && k * 2 <= MAX_CHALLENGERS)
+    {
+        k *= 2;
+    }
+
+    return k;
+}
+
+// The trainer's step taken k ways: x1, x2, x0.5, x4, x0.25, ... A step is
+// linear in its size, so one step gives them all. The best one comes back
+// in challenger, with its score.
+static func Search::spread(Search* self, Opt* champion, Opt* stepped, int k, Opt* challenger) -> double
+{
+    double          sizes[MAX_CHALLENGERS] = { 1, 2, 0.5, 4, 0.25, 8, 0.125, 16 };
+    Opt             tries[MAX_CHALLENGERS];
+    double          scores[MAX_CHALLENGERS];
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(stepped);
+
+    for (int j = 0; j < k; j++)
+    {
+        Slice<double> w = Opt::flat(&tries[j]);
+
+        for (int i = 0; i < w.len; i++)
+        {
+            w[i] = from[i] + sizes[j] * (to[i] - from[i]);
+        }
+    }
+
+    Trial::score_all(self.trial, tries, scores, k);
+
+    int best = 0;
+
+    for (int j = 1; j < k; j++)
+    {
+        if (scores[j] < scores[best])
+        {
+            best = j;
+        }
+    }
+
+    *challenger = tries[best];
+
+    return scores[best];
+}
+
+// A second's advice goes smaller for a fighter who already swings hard:
+// the step from champion to challenger is divided by the champion's lr scale.
+static func Search::fit_style(Opt* champion, Opt* challenger)
+{
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+    double          calm = exp(-champion.log_lr);
+
+    for (int j = 0; j < to.len; j++)
+    {
+        to[j] = from[j] + calm * (to[j] - from[j]);
+    }
+}
+
+// The fighter's own backbone: it spars with the second's advice and with the
+// opposite of it, and keeps whichever did better. Gives that one's score.
+static func Search::spar(Search* self, Opt* champion, Opt* challenger) -> double
+{
+    Opt             tries[2];
+    double          scores[2];
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+    Slice<double>   against = Opt::flat(&tries[1]);
+
+    tries[0] = *challenger;
+
+    for (int j = 0; j < to.len; j++)
+    {
+        against[j] = from[j] - (to[j] - from[j]);
+    }
+
+    Trial::score_all(self.trial, tries, scores, 2);
+    *challenger = tries[scores[1] < scores[0]];
+
+    return fmin(scores[0], scores[1]);
+}
+
+#define PARTNER_SEEDS 1000000
+
+// Sparring partners for a generation: inits no fixed set uses. The same for
+// every way of searching from the same seed, so the ways stay comparable.
+static func Search::partners(Search* self, int gen) -> long
+{
+    return PARTNER_SEEDS + self.seed * 10000 + gen * self.trial.seeds;
+}
+
+#define HARD_POOL 8
+#define BOLDER 1.5
+#define BOLDEST 8
+
+// The champion's step to the challenger, made `times` as long.
+static func Search::stretch(Opt* champion, Opt* challenger, double times)
+{
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+
+    for (int j = 0; j < to.len; j++)
+    {
+        to[j] = from[j] + times * (to[j] - from[j]);
+    }
+}
+#define REMATCH_SEEDS 5000
+
+// A narrow win gets a rematch with new partners: does the challenger win again?
+static func Search::rematch(Search* self, Opt* champion, Opt* challenger, int gen) -> int
+{
+    Trial   ring = *self.trial;
+    Opt     pair[2];
+    double  scores[2];
+
+    ring.seed_list = 0;
+    ring.first_seed = PARTNER_SEEDS + self.seed * 10000 + REMATCH_SEEDS + gen * ring.seeds;
+    pair[0] = *champion;
+    pair[1] = *challenger;
+    Trial::score_all(&ring, pair, scores, 2);
+
+    return scores[1] < scores[0];
+}
+
+// The partners the champion struggles with most: of HARD_POOL new ones, the
+// worst `seeds` for it go into picked, which the sparring trial then uses.
+static func Search::hardest(Search* self, Opt* champion, int gen, long* picked)
+{
+    long    pool[HARD_POOL];
+    double  scores[HARD_POOL];
+    int     taken[HARD_POOL];
+
+    for (int k = 0; k < HARD_POOL; k++)
+    {
+        pool[k] = PARTNER_SEEDS + self.seed * 10000 + gen * HARD_POOL + k;
+        taken[k] = 0;
+    }
+
+    Trial::score_seeds(self.trial, champion, pool, scores, HARD_POOL);
+
+    for (int s = 0; s < self.trial.seeds; s++)
+    {
+        int worst = -1;
+
+        for (int k = 0; k < HARD_POOL; k++)
+        {
+            if (!taken[k] && (worst < 0 || scores[k] > scores[worst]))
+            {
+                worst = k;
+            }
+        }
+
+        taken[worst] = 1;
+        picked[s] = pool[worst];
+    }
+}
+
+// Leaves the last champion in champion and gives its score, always on the
+// trial's own fixed inits.
+// rungs[0] is Adam; rungs[rung] is the trainer now. Only LadderDown and
+// LadderGrow climb past rung 0: a beaten champion goes up a rung, a losing
+// trainer goes down one.
+func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> double
+{
+    Rng         rng = Rng::new(self.seed);
+    c_string    name = Mode::name(mode);
+
+    *champion = Opt::adam(&rng);
+
+    Opt*        rungs = Mem::alloc::<Opt>(MAX_RUNGS);
+    int         rung = 0;
+    Opt         challenger;
+    Opt         grad;
+    Moments     st = Moments::new(OPT_CORE);
+    Opt         act_coach = Opt {};
+    Moments     act_st = Moments::new(OPT_WEIGHTS - OPT_CORE);
+    Trial*      fixed = self.trial;
+    Trial       sparring = *fixed;
+    long        picked[HARD_POOL];
+    double      boldness = 1;
+    double      best = Trial::score(fixed, champion);
+    int         wins = 0;
+
+    defer Mem::free(rungs);
+    defer Moments::free(&st);
+    defer Moments::free(&act_st);
+
+    // the coaches' own game plans run over the whole search
+    st.total = generations;
+    act_st.total = generations;
+
+    // everything below scores against self.trial, so fresh partners go in there
+    if (self.fresh)
+    {
+        self.trial = &sparring;
+    }
+
+    rungs[0] = *champion;
+
+    if (!self.quiet)
+    {
+        printf("\n[%s] start (Adam) %.3f\n", name, best);
+    }
+
+    for (int gen = 1; gen <= generations; gen++)
+    {
+        if (self.fresh && self.hard)
+        {
+            sparring.seed_list = 0;
+            Search::hardest(self, champion, gen, picked);
+            sparring.seed_list = picked;
+            best = Trial::score(self.trial, champion);
+        }
+        else if (self.fresh)
+        {
+            sparring.first_seed = Search::partners(self, gen);
+            best = Trial::score(self.trial, champion);
+        }
+
+        if (self.exact)
+        {
+            Trial::gradient(self.trial, champion, self.window, &grad);
+        }
+        else
+        {
+            es_gradient(self, &rng, champion, &grad);
+        }
+
+        Search::hold_grad(self, &grad);
+        challenger = *champion;
+        Opt::step(&rungs[rung], &st, Opt::flat(&challenger), Opt::flat(&grad), self.meta_lr);
+
+        if (self.coaches)
+        {
+            Slice<double> all = Opt::flat(&challenger);
+            Slice<double> act_grad = Opt::flat(&grad);
+
+            Opt::step(&act_coach, &act_st, Slice::sub(all, OPT_CORE, OPT_WEIGHTS), Slice::sub(act_grad, OPT_CORE, OPT_WEIGHTS), self.meta_lr);
+        }
+
+        if (self.bold && boldness != 1)
+        {
+            Search::stretch(champion, &challenger, boldness);
+        }
+
+        Search::hold(self, &challenger, champion);
+
+        if (self.exact)
+        {
+            Search::fit_style(champion, &challenger);
+        }
+
+        int     k = mode == Mode::LadderGrow ? challengers_at(gen) : 1;
+        double  score;
+
+        if (self.exact)
+        {
+            score = Search::spar(self, champion, &challenger);
+        }
+        else if (k > 1)
+        {
+            score = Search::spread(self, champion, &challenger, k, &challenger);
+        }
+        else
+        {
+            score = Trial::score(self.trial, &challenger);
+        }
+
+        Bout bout = score < best ? Bout::KO : Bout::Lost;
+
+        if (bout == Bout::KO && best - score <= self.ko_margin)
+        {
+            bout = Bout::Decision;
+
+            if (self.judged && self.fresh && !Search::rematch(self, champion, &challenger, gen))
+            {
+                bout = Bout::Overturned;
+            }
+        }
+
+        int won = bout == Bout::KO || bout == Bout::Decision;
+
+        if (self.bold)
+        {
+            boldness = bout == Bout::KO ? fmin(boldness * BOLDER, BOLDEST) : won ? boldness : 1;
+        }
+
+        if (won)
+        {
+            if ((mode == Mode::LadderDown || mode == Mode::LadderGrow) && rung + 1 < MAX_RUNGS)
+            {
+                rungs[++rung] = *champion;
+            }
+
+            promote(mode, &rungs[rung], champion);
+            *champion = challenger;
+            best = score;
+            wins++;
+        }
+        else if ((mode == Mode::LadderDown || mode == Mode::LadderGrow) && rung > 0)
+        {
+            rung--;
+        }
+
+        if (self.log)
+        {
+            // with new partners every generation, best is against them; show the fixed inits
+            SearchLog::add(self.log, self.fresh ? Trial::score(fixed, champion) : best, bout, rung);
+        }
+
+        if (!self.quiet)
+        {
+            printf("gen %3d  champion %.3f  challenger %.3f  rung %d  %s\n", gen, best, score, rung, score == best ? "win" : "");
+        }
+    }
+
+    if (!self.quiet)
+    {
+        printf("[%s] %d wins, lr x%.2f\n", name, wins, exp(champion.log_lr));
+    }
+
+    if (self.fresh)
+    {
+        self.trial = fixed;
+        best = Trial::score(fixed, champion);
+    }
+
+    return best;
+}
+
+// octagon gradcheck: how well the second's gradient lines up with a fine ES
+// estimate. A cosine near 1 means it points the right way.
+func gradcheck(Trial* trial, int window)
+{
+    Rng     rng = Rng::new(3);
+    Opt     opt = Opt::adam(&rng);
+    Opt     exact;
+    Opt     es;
+    Search  search = Search::new(trial, 0.02, 1);
+
+    for (int k = 0; k < F_HIDDEN; k++)
+    {
+        opt.w2[k] = Rng::spread(&rng, 0.3);
+    }
+
+    search.pairs = 64;
+    search.sigma = 0.01;
+    search.plan = 1;
+    search.coaches = 1;
+    Trial::gradient(trial, &opt, window, &exact);
+    es_gradient(&search, &rng, &opt, &es);
+
+    Slice<double> a = Opt::flat(&exact);
+    Slice<double> b = Opt::flat(&es);
+    double dot = 0;
+    double na = 0;
+    double nb = 0;
+
+    for (int j = 0; j < a.len; j++)
+    {
+        printf("%2d  exact %+.5f  es %+.5f\n", j, a[j], b[j]);
+        dot += a[j] * b[j];
+        na += a[j] * a[j];
+        nb += b[j] * b[j];
+    }
+
+    printf("cosine %.3f\n", dot / sqrt(na * nb));
+}

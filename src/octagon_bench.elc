@@ -1,0 +1,363 @@
+#module "./octagon_main.elc"
+
+// One way to search.
+struct Arm
+{
+    c_string    name;
+    Mode        mode;
+    double      meta_lr;
+    int         exact;      // the coach is a second (see Search.exact)
+    int         fresh;      // new sparring partners every generation (see Search.fresh)
+    int         plan;       // a game plan: the lr can change over a run (see Search.plan)
+    int         coaches;    // an activation coach too (see Search.coaches)
+    int         hard;       // partners the champion struggles with (see Search.hard)
+    int         judged;     // decisions need a rematch, KOs don't (see Search.judged)
+    int         bold;       // a KO makes the next steps bolder (see Search.bold)
+}
+
+#define RETUNE_SCALES 8
+
+// Plain Adam with the champion's own activation, its lr tuned again for it
+// (the best of RETUNE_SCALES around trial.lr on the seen inits). Gives its
+// unseen score: what the activation alone is worth.
+static func adam_with(Trial* trial, Act act) -> double
+{
+    double  scales[RETUNE_SCALES] = { 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4 };
+    double  best_seen = 1000;
+    double  best_unseen = 0;
+    Opt     opt = Opt {};
+
+    opt.act = act;
+
+    for (int k = 0; k < RETUNE_SCALES; k++)
+    {
+        Opt::set_lr(&opt, scales[k]);
+
+        double seen = Trial::score(trial, &opt);
+
+        if (seen < best_seen)
+        {
+            best_seen = seen;
+            best_unseen = Trial::check(trial, &opt);
+        }
+    }
+
+    return best_unseen;
+}
+
+// mean, with its standard error in se
+static func mean_se(double* x, int n, double* se) -> double
+{
+    double  mean = 0;
+    double  var = 0;
+
+    for (int i = 0; i < n; i++)
+    {
+        mean += x[i];
+    }
+
+    mean /= n;
+
+    for (int i = 0; i < n; i++)
+    {
+        var += (x[i] - mean) * (x[i] - mean);
+    }
+
+    *se = sqrt(var / (n - 1) / n);
+
+    return mean;
+}
+
+#define MAX_ARMS 8
+#define MAX_SEEDS 32
+
+// a - b seed by seed, so the luck of a seed cancels out
+static func paired(double* a, double* b, int n, double* se) -> double
+{
+    double d[MAX_SEEDS];
+
+    for (int i = 0; i < n; i++)
+    {
+        d[i] = a[i] - b[i];
+    }
+
+    return mean_se(d, n, se);
+}
+
+static func verdict(double diff, double se) -> c_string
+{
+    if (diff < -2 * se)
+    {
+        return "better";
+    }
+
+    if (diff > 2 * se)
+    {
+        return "worse";
+    }
+
+    return "same";
+}
+
+#define ADAM_LRS 5
+
+// Plain Adam with its lr tuned: the best of x1 to x16 on the seen inits goes
+// into trial.lr. Every search then starts from it, so what they find has to
+// be more than a better learning rate.
+func tune_adam(Trial* trial, double* seen, double* unseen)
+{
+    Rng     rng = Rng::new(0);
+    Opt     opt = Opt::adam(&rng);
+    int     scale = 1;
+
+    *seen = 1000;
+
+    for (int k = 0; k < ADAM_LRS; k++)
+    {
+        Opt::set_lr(&opt, 1 << k);
+
+        double  score = Trial::score(trial, &opt);
+        double  check = Trial::check(trial, &opt);
+
+        printf("Adam lr x%-2d   seen %.3f  unseen %.3f\n", 1 << k, score, check);
+
+        if (score < *seen)
+        {
+            *seen = score;
+            *unseen = check;
+            scale = 1 << k;
+        }
+    }
+
+    trial.lr *= scale;
+}
+
+// Every arm from the same search seeds, and plain Adam with a tuned lr as the
+// bar for all of them. Discard gets a range of meta lrs, so ladder has to
+// beat a tuned discard, not just one. The ladder-lr and
+// ladder-f arms tell which half of the beaten champion does the work.
+// The first `discards` arms are discard ones: the ladders are judged against the best of them.
+static func bench_arms(Arm* arms, int count, int discards, int seeds, int generations, int horizon, c_string task)
+{
+    int         flow = strcmp(task, "spring") != 0;
+    FlowSet     train = FlowSet::make(flow ? 200 : 0, 1, 0.01);
+    FlowSet     test = FlowSet::make(flow ? 50 : 0, 100000, 0.01);
+    Trial       trial = flow ? Trial::flow(horizon, &train, &test) : Trial::spring(horizon);
+    double      seen[MAX_ARMS][MAX_SEEDS];
+    double      unseen[MAX_ARMS][MAX_SEEDS];
+    double      act_only[MAX_ARMS][MAX_SEEDS];
+    Rng         rng = Rng::new(0);
+    Opt         opt = Opt::adam(&rng);
+    time_t      start = time(0);
+
+    defer FlowSet::free(&train);
+    defer FlowSet::free(&test);
+
+    if (seeds > MAX_SEEDS)
+    {
+        seeds = MAX_SEEDS;
+    }
+
+    printf("task %s, %d seeds, %d generations, %d steps per A\n", flow ? "flow" : "spring", seeds, generations, horizon);
+    double  adam_seen;
+    double  adam_unseen;
+
+    tune_adam(&trial, &adam_seen, &adam_unseen);
+    printf("searches start from Adam lr %g\n\n", trial.lr);
+
+    for (int s = 0; s < seeds; s++)
+    {
+        for (int a = 0; a < count; a++)
+        {
+            Search search = Search::new(&trial, arms[a].meta_lr, 100 + s);
+
+            search.quiet = 1;
+            search.exact = arms[a].exact;
+            search.fresh = arms[a].fresh;
+            search.plan = arms[a].plan;
+            search.coaches = arms[a].coaches;
+            search.hard = arms[a].hard;
+            search.judged = arms[a].judged;
+            search.bold = arms[a].bold;
+            seen[a][s] = Search::run(&search, arms[a].mode, generations, &opt);
+            unseen[a][s] = Trial::check(&trial, &opt);
+            act_only[a][s] = arms[a].coaches ? adam_with(&trial, opt.act) : 0;
+            printf("seed %2d  %-15s seen %.3f  unseen %.3f  lr x%.2f -> x%.2f  act gain %.2f leak %.3f", s, arms[a].name, seen[a][s], unseen[a][s], exp(opt.log_lr), exp(opt.log_lr_end), opt.act.gain, opt.act.leak);
+
+            if (arms[a].coaches)
+            {
+                printf("  adam+act %.3f", act_only[a][s]);
+            }
+
+            printf("\n");
+            fflush(stdout);
+        }
+    }
+
+    double  m_seen[MAX_ARMS];
+    double  m_unseen[MAX_ARMS];
+    double  se_seen[MAX_ARMS];
+    double  se_unseen[MAX_ARMS];
+    int     best = 0;
+
+    printf("\n%-15s %17s %17s\n", "", "seen", "unseen");
+
+    for (int a = 0; a < count; a++)
+    {
+        m_seen[a] = mean_se(seen[a], seeds, &se_seen[a]);
+        m_unseen[a] = mean_se(unseen[a], seeds, &se_unseen[a]);
+        printf("%-15s %8.3f ± %.3f  %8.3f ± %.3f\n", arms[a].name, m_seen[a], se_seen[a], m_unseen[a], se_unseen[a]);
+
+        if (a < discards && m_seen[a] < m_seen[best])
+        {
+            best = a;
+        }
+    }
+
+    printf("\nagainst the best discard (%s), seed by seed; better means beyond 2 standard errors\n", arms[best].name);
+
+    for (int a = discards; a < count; a++)
+    {
+        double  se_seen;
+        double  se_unseen;
+        double  d_seen = paired(seen[a], seen[best], seeds, &se_seen);
+        double  d_unseen = paired(unseen[a], unseen[best], seeds, &se_unseen);
+
+        printf("%-15s seen %+.3f ± %.3f %-6s  unseen %+.3f ± %.3f %s\n", arms[a].name, d_seen, se_seen, verdict(d_seen, se_seen), d_unseen, se_unseen, verdict(d_unseen, se_unseen));
+    }
+
+    printf("\nagainst Adam re-tuned with the champion's own activation, seed by seed (unseen)\n");
+
+    for (int a = 0; a < count; a++)
+    {
+        if (arms[a].coaches)
+        {
+            double se;
+            double d = paired(unseen[a], act_only[a], seeds, &se);
+            double se_act;
+            double m_act = mean_se(act_only[a], seeds, &se_act);
+
+            printf("%-15s adam+act %8.3f ± %.3f   champion %+.3f ± %.3f %s\n", arms[a].name, m_act, se_act, d, se, verdict(d, se));
+        }
+    }
+
+    printf("\nagainst tuned Adam (lr %g), where every search started\n", trial.lr);
+
+    for (int a = 0; a < count; a++)
+    {
+        double d_seen = m_seen[a] - adam_seen;
+        double d_unseen = m_unseen[a] - adam_unseen;
+
+        printf("%-15s seen %+.3f ± %.3f %-6s  unseen %+.3f ± %.3f %s\n", arms[a].name, d_seen, se_seen[a], verdict(d_seen, se_seen[a]), d_unseen, se_unseen[a], verdict(d_unseen, se_unseen[a]));
+    }
+
+    printf("\n%lds\n", (long)(time(0) - start));
+}
+
+func bench(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[8] = {
+        Arm { .name = "discard 0.02", .mode = Mode::Discard, .meta_lr = 0.02 },
+        Arm { .name = "discard 0.04", .mode = Mode::Discard, .meta_lr = 0.04 },
+        Arm { .name = "discard 0.08", .mode = Mode::Discard, .meta_lr = 0.08 },
+        Arm { .name = "discard 0.16", .mode = Mode::Discard, .meta_lr = 0.16 },
+        Arm { .name = "ladder", .mode = Mode::Ladder, .meta_lr = 0.02 },
+        Arm { .name = "ladder-lr", .mode = Mode::LadderLr, .meta_lr = 0.02 },
+        Arm { .name = "ladder-f", .mode = Mode::LadderF, .meta_lr = 0.02 },
+        Arm { .name = "ladder-down", .mode = Mode::LadderDown, .meta_lr = 0.02 },
+    };
+
+    bench_arms(arms, 8, 4, seeds, generations, horizon, task);
+}
+
+// Only the arms that matter for the ladders that step down, over more generations.
+func duel(int seeds, int generations, int horizon)
+{
+    Arm arms[5] = {
+        Arm { .name = "discard 0.04", .mode = Mode::Discard, .meta_lr = 0.04 },
+        Arm { .name = "discard 0.08", .mode = Mode::Discard, .meta_lr = 0.08 },
+        Arm { .name = "ladder", .mode = Mode::Ladder, .meta_lr = 0.02 },
+        Arm { .name = "ladder-down", .mode = Mode::LadderDown, .meta_lr = 0.02 },
+        Arm { .name = "ladder-grow", .mode = Mode::LadderGrow, .meta_lr = 0.02 },
+    };
+
+    bench_arms(arms, 5, 2, seeds, generations, horizon, "flow");
+}
+
+// ES coaches against seconds that the fighter can overrule (Search::spar).
+func coach(int seeds, int generations, int horizon)
+{
+    Arm arms[6] = {
+        Arm { .name = "ES discard", .mode = Mode::Discard, .meta_lr = 0.04 },
+        Arm { .name = "2nd discard", .mode = Mode::Discard, .meta_lr = 0.02, .exact = 1 },
+        Arm { .name = "2nd disc 0.04", .mode = Mode::Discard, .meta_lr = 0.04, .exact = 1 },
+        Arm { .name = "2nd disc 0.08", .mode = Mode::Discard, .meta_lr = 0.08, .exact = 1 },
+        Arm { .name = "2nd ladder", .mode = Mode::Ladder, .meta_lr = 0.02, .exact = 1 },
+        Arm { .name = "2nd ladder-dn", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1 },
+    };
+
+    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+}
+
+// The same partners every time against new ones every generation.
+func partners(int seeds, int generations, int horizon)
+{
+    Arm arms[6] = {
+        Arm { .name = "ES same", .mode = Mode::Discard, .meta_lr = 0.04 },
+        Arm { .name = "ES fresh", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1 },
+        Arm { .name = "2nd same", .mode = Mode::Discard, .meta_lr = 0.02, .exact = 1 },
+        Arm { .name = "2nd fresh", .mode = Mode::Discard, .meta_lr = 0.02, .exact = 1, .fresh = 1 },
+        Arm { .name = "2nd ladder fr", .mode = Mode::Ladder, .meta_lr = 0.02, .exact = 1, .fresh = 1 },
+        Arm { .name = "2nd ldr-dn fr", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1 },
+    };
+
+    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+}
+
+// Fighters that come with everything: new partners, a game plan and more
+// than one coach, against the old way.
+func full(int seeds, int generations, int horizon)
+{
+    Arm arms[6] = {
+        Arm { .name = "ES old", .mode = Mode::Discard, .meta_lr = 0.04 },
+        Arm { .name = "ES all", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1 },
+        Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
+        Arm { .name = "2nd all", .mode = Mode::Discard, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1 },
+        Arm { .name = "2nd ladder all", .mode = Mode::Ladder, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1 },
+        Arm { .name = "2nd ldr-dn all", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1 },
+    };
+
+    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+}
+
+// ES all hard alone, with the fair baseline: Adam re-tuned for the activation it found.
+func baseline(int seeds, int generations, int horizon)
+{
+    Arm arms[1] = {
+        Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
+    };
+
+    bench_arms(arms, 1, 1, seeds, generations, horizon, "flow");
+}
+
+// ES all hard, with and without rematches for wins by decision.
+func judged(int seeds, int generations, int horizon)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
+        Arm { .name = "ES hard judged", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .judged = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, "flow");
+}
+
+// ES all hard, and the same where a KO makes the fighter bolder.
+func bold(int seeds, int generations, int horizon)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
+        Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, "flow");
+}

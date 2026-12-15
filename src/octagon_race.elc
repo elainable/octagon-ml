@@ -1,0 +1,252 @@
+#module "./octagon_main.elc"
+
+#define RACE_FRAMES 61
+#define RACERS 3
+#define TRAINED_UNTIL 3.0
+
+// Every predictor rolled out from the same start as the simulator. The
+// whole race is worked out at the start; the window only reveals it.
+// After the end it waits a moment and moves on to the next start.
+struct Race
+{
+    Predictor   racers[RACERS];
+    Color       colors[RACERS];
+    double      truth[RACE_FRAMES][CELLS];
+    double      guess[RACERS][RACE_FRAMES][CELLS];
+    double      error[RACERS][RACE_FRAMES];
+    double      scale;
+    double      worst;
+    int         seed;
+    int         frame;
+    int         paused;
+    int         ticks_per_frame;
+    int         tick;
+    int         hold;
+}
+
+static func Race::restart(Race* self)
+{
+    Rng     rng = Rng::new(self.seed);
+    Burgers sim = Burgers::random(0.01, &rng);
+
+    for (int f = 0; f < RACE_FRAMES; f++)
+    {
+        if (f > 0)
+        {
+            Burgers::advance(&sim, FRAME_DT);
+        }
+
+        coarsen(&sim, self.truth[f]);
+    }
+
+    self.scale = 0.000001;
+    self.worst = 0.000001;
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        self.scale = fmax(self.scale, fabs(self.truth[0][c]));
+    }
+
+    for (int r = 0; r < RACERS; r++)
+    {
+        memcpy(self.guess[r][0], self.truth[0], sizeof(double) * CELLS);
+
+        for (int f = 0; f < RACE_FRAMES; f++)
+        {
+            if (f > 0)
+            {
+                Predictor::step(&self.racers[r], self.guess[r][f - 1], self.guess[r][f]);
+            }
+
+            self.error[r][f] = rmse(self.guess[r][f], self.truth[f]);
+            self.worst = fmax(self.worst, self.error[r][f]);
+        }
+    }
+
+    self.frame = 0;
+    self.tick = 0;
+    self.hold = 0;
+}
+
+static func Race::keys(Race* self)
+{
+    if (IsKeyPressed(KEY_SPACE))
+    {
+        self.paused = !self.paused;
+    }
+
+    if (IsKeyPressed(KEY_R))
+    {
+        self.seed++;
+        Race::restart(self);
+    }
+
+    if (IsKeyPressed(KEY_ENTER))
+    {
+        Race::restart(self);
+    }
+
+    if (IsKeyPressed(KEY_RIGHT) && self.ticks_per_frame > 1)
+    {
+        self.ticks_per_frame--;
+    }
+
+    if (IsKeyPressed(KEY_LEFT))
+    {
+        self.ticks_per_frame++;
+    }
+}
+
+// u between cell centers, read as a smooth line; x runs over [0, 1)
+static func sample(double* u, double x) -> double
+{
+    double  at = x * CELLS - 0.5;
+    int     i = (int)floor(at);
+    double  t = at - i;
+
+    return u[(i + CELLS) % CELLS] * (1 - t) + u[(i + 1) % CELLS] * t;
+}
+
+#define PAUSE_AT_END 90
+
+static func Race::advance(Race* self)
+{
+    if (self.paused || ++self.tick < self.ticks_per_frame)
+    {
+        return;
+    }
+
+    self.tick = 0;
+
+    if (self.frame < RACE_FRAMES - 1)
+    {
+        self.frame++;
+    }
+    else if (++self.hold >= PAUSE_AT_END / self.ticks_per_frame)
+    {
+        self.hold = 0;
+        self.seed++;
+        Race::restart(self);
+    }
+}
+
+// where the race is, and where training data ran out
+static func Race::draw_timeline(Race* self, Rectangle box)
+{
+    double end = (RACE_FRAMES - 1) * FRAME_DT;
+    double fence = box.x + box.width * TRAINED_UNTIL / end;
+
+    DrawRectangleRec(box, rgb(28, 28, 34));
+    DrawRectangle((int)box.x, (int)box.y, (int)(box.width * self.frame / (RACE_FRAMES - 1)), (int)box.height, rgb(70, 70, 82));
+    line(fence, box.y - 4, fence, box.y + box.height + 4, 2, rgb(235, 235, 240));
+    DrawText("trained up to here", (int)fence - 150, (int)(box.y + box.height + 6), 16, rgb(150, 150, 160));
+    DrawText("never seen beyond", (int)fence + 10, (int)(box.y + box.height + 6), 16, rgb(150, 150, 160));
+    DrawText(TextFormat("t %.1f / %.0f", self.frame * FRAME_DT, end), (int)box.x, (int)(box.y + box.height + 6), 16, rgb(150, 150, 160));
+}
+
+// truth in white, the model in its color, the gap between them in red
+static func Race::draw_panel(Race* self, Rectangle box, int r)
+{
+    double* truth = self.truth[self.frame];
+    double* guess = self.guess[r][self.frame];
+    double  mid = box.y + box.height / 2;
+    double  px = box.height / 2 / (self.scale * 1.25);
+    int     width = (int)box.width;
+
+    DrawRectangleRec(box, rgb(18, 18, 22));
+    line(box.x, mid, box.x + box.width, mid, 1, rgb(45, 45, 52));
+
+    for (int x = 0; x < width; x++)
+    {
+        double  at = (double)x / width;
+        double  yt = mid - sample(truth, at) * px;
+        double  yg = mid - sample(guess, at) * px;
+
+        line(box.x + x + 0.5, yt, box.x + x + 0.5, yg, 1, Color { .r = 230, .g = 60, .b = 60, .a = 150 });
+    }
+
+    for (int x = 0; x + 2 <= width; x += 2)
+    {
+        double a = (double)x / width;
+        double b = (double)(x + 2) / width;
+
+        line(box.x + x, mid - sample(truth, a) * px, box.x + x + 2, mid - sample(truth, b) * px, 3, rgb(235, 235, 240));
+        line(box.x + x, mid - sample(guess, a) * px, box.x + x + 2, mid - sample(guess, b) * px, 2, self.colors[r]);
+    }
+}
+
+// the model's error now, as a bar against still's
+static func Race::draw_score(Race* self, Rectangle box, int r)
+{
+    double  base = fmax(self.error[0][self.frame], 0.000001);
+    double  share = fmin(1, self.error[r][self.frame] / base);
+
+    DrawText(self.racers[r].name, (int)box.x, (int)box.y + 10, 28, self.colors[r]);
+    DrawText(TextFormat("error %.3f", self.error[r][self.frame]), (int)box.x, (int)box.y + 46, 20, rgb(200, 200, 205));
+    DrawRectangle((int)box.x, (int)box.y + 80, (int)box.width, 14, rgb(35, 35, 42));
+    DrawRectangle((int)box.x, (int)box.y + 80, (int)(box.width * share), 14, Color { .r = 230, .g = 60, .b = 60, .a = 200 });
+
+    if (r > 0)
+    {
+        DrawText(TextFormat("%.0f%% of still's", 100 * share), (int)box.x, (int)box.y + 100, 16, rgb(150, 150, 160));
+    }
+}
+
+// octagon race [seed]: the simulator and every predictor from the same start.
+func race(int seed)
+{
+    MlpNet*    mlp = Mem::box(MlpNet {});
+    LocalNet*   local = Mem::box(LocalNet {});
+
+    defer Mem::free(mlp);
+    defer Mem::free(local);
+
+    if (!weights_load(MLP_FILE, MlpNet::flat(mlp)) || !weights_load(LOCAL_FILE, LocalNet::flat(local)))
+    {
+        printf("no trained models: run `build/ladder flow` first\n");
+
+        return;
+    }
+
+    Race* self = Mem::box(Race { .seed = seed, .ticks_per_frame = 6 });
+
+    defer Mem::free(self);
+
+    self.racers[0] = Predictor { .name = "still", .kind = PredictorKind::Still };
+    self.racers[1] = Predictor { .name = "mlp", .kind = PredictorKind::Mlp, .mlp = mlp };
+    self.racers[2] = Predictor { .name = "local", .kind = PredictorKind::Local, .local = local };
+    self.colors[0] = rgb(130, 130, 140);
+    self.colors[1] = rgb(240, 110, 170);
+    self.colors[2] = rgb(110, 220, 140);
+
+    Race::restart(self);
+    SetTraceLogLevel(LOG_WARNING);
+    InitWindow(VIEW_W, VIEW_H, "octagon: race");
+    SetTargetFPS(60);
+
+    double panel_h = (VIEW_H - 150 - 2 * 16) / 3.0;
+
+    while (!WindowShouldClose())
+    {
+        Race::keys(self);
+        Race::advance(self);
+
+        BeginDrawing();
+        ClearBackground(rgb(12, 12, 15));
+        DrawText(TextFormat("start #%d, never seen in training%s", self.seed, self.paused ? "   (paused)" : ""), MARGIN, 14, 20, rgb(220, 220, 225));
+        Race::draw_timeline(self, Rectangle { .x = MARGIN, .y = 48, .width = VIEW_W - 2 * MARGIN, .height = 10 });
+
+        for (int r = 0; r < RACERS; r++)
+        {
+            double y = 100 + r * (panel_h + 16);
+
+            Race::draw_score(self, Rectangle { .x = MARGIN, .y = y, .width = 200, .height = panel_h }, r);
+            Race::draw_panel(self, Rectangle { .x = MARGIN + 230, .y = y, .width = VIEW_W - 2 * MARGIN - 230, .height = panel_h }, r);
+        }
+
+        DrawText("white: the simulator   red: how far off the model is   space pause   R next   enter replay   left/right speed", MARGIN, VIEW_H - 26, 16, rgb(120, 120, 130));
+        EndDrawing();
+    }
+
+    CloseWindow();
+}

@@ -1,0 +1,77 @@
+#module "./octagon_main.elc"
+
+#define CELLS 32
+#define FRAMES 31
+#define FRAME_DT 0.1
+
+// One simulated run, coarsened to CELLS cells, a frame every FRAME_DT.
+struct Flow
+{
+    double  u[FRAMES][CELLS];
+}
+
+// Runs from random starts. Train and test sets differ only in their seeds.
+struct FlowSet
+{
+    Flow*   runs;
+    int     count;
+}
+
+// fine cells averaged down to CELLS, as finite volumes do
+static func coarsen(Burgers* sim, double* out)
+{
+    int per = GRID / CELLS;
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        double sum = 0;
+
+        for (int k = 0; k < per; k++)
+        {
+            sum += sim.u[c * per + k];
+        }
+
+        out[c] = sum / per;
+    }
+}
+
+func FlowSet::make(int count, long first_seed, double nu) -> FlowSet
+{
+    FlowSet self = FlowSet { .runs = Mem::alloc::<Flow>(count), .count = count };
+
+    for (int r = 0; r < count; r++)
+    {
+        Rng     rng = Rng::new(first_seed + r);
+        Burgers sim = Burgers::random(nu, &rng);
+
+        for (int f = 0; f < FRAMES; f++)
+        {
+            if (f > 0)
+            {
+                Burgers::advance(&sim, FRAME_DT);
+            }
+
+            coarsen(&sim, self.runs[r].u[f]);
+        }
+    }
+
+    return self;
+}
+
+// how far apart two frames are
+func rmse(double* a, double* b) -> double
+{
+    double sum = 0;
+
+    for (int c = 0; c < CELLS; c++)
+    {
+        sum += (a[c] - b[c]) * (a[c] - b[c]);
+    }
+
+    return sqrt(sum / CELLS);
+}
+
+func FlowSet::free(FlowSet* self)
+{
+    Mem::free(self.runs);
+}
