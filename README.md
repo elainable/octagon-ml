@@ -133,7 +133,7 @@ is not tested yet.
 
 ## How it was made
 
-Made by yaeju and Claude (Anthropic) together, in one long day.
+Made by yaeju and Claude (Anthropic) together.
 
 The ideas and every rule of the gym (champions, the ladder, seconds,
 sparring, hard partners, KO and decision) are yaeju's, mostly worked out by
