@@ -18,6 +18,8 @@ struct WatchArm
     int         hard;
     int         judged;
     int         bold;
+    int         rehearse;
+    int         calibrate;
     int         wide;       // drawn wide underneath, for an arm others often run on top of
     Trial*      trial;
     int         generations;
@@ -42,6 +44,8 @@ static func watch_arm(void* arg) -> void*
     search.hard = arm.hard;
     search.judged = arm.judged;
     search.bold = arm.bold;
+    search.rehearse = arm.rehearse;
+    search.calibrate = arm.calibrate;
     Search::run(&search, arm.mode, arm.generations, &arm.champion);
 
     double unseen = Trial::check(arm.trial, &arm.champion);
@@ -319,18 +323,18 @@ static func watch_set(c_string set, WatchArm* arms) -> int
     arms[0] = WatchArm { .name = "ES old", .mode = Mode::Discard, .meta_lr = 0.04, .color = rgb(90, 170, 255) };
     arms[1] = WatchArm { .name = "ES all", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .color = rgb(190, 140, 255) };
     arms[2] = WatchArm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
-    arms[3] = WatchArm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .color = rgb(240, 110, 170) };
-    arms[4] = WatchArm { .name = "2nd ldr-dn all", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1, .color = rgb(110, 220, 140) };
+    arms[3] = WatchArm { .name = "ES rehearse", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .rehearse = 1, .color = rgb(240, 110, 170) };
+    arms[4] = WatchArm { .name = "ES rehearse+", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .rehearse = 1, .calibrate = 1, .color = rgb(110, 220, 140) };
 
     return 5;
 }
 
 // octagon watch [set] [generations] [horizon]: a bench drawn as it runs, a
 // new seed every round. set is full (the default) or ladder.
-func watch(c_string set, int generations, int horizon)
+func watch(c_string set, int generations, int horizon, Equation eq)
 {
-    FlowSet     train = FlowSet::make(200, 1, 0.01);
-    FlowSet     test = FlowSet::make(50, 100000, 0.01);
+    FlowSet     train = FlowSet::make(200, 1, eq);
+    FlowSet     test = FlowSet::make(50, 100000, eq);
     Trial       trial = Trial::flow(horizon, &train, &test);
     double      adam_seen;
     double      adam_unseen;
@@ -390,7 +394,7 @@ func watch(c_string set, int generations, int horizon)
 
         BeginDrawing();
         ClearBackground(rgb(12, 12, 15));
-        DrawText(TextFormat("%s bench: A = local net on the fluid, %d steps per A, tuned Adam lr %g", set, horizon, trial.lr), MARGIN, 14, 18, rgb(220, 220, 225));
+        DrawText(TextFormat("%s bench on %s: A = local net, %d steps per A, tuned Adam lr %g", set, Equation::name(eq), horizon, trial.lr), MARGIN, 14, 18, rgb(220, 220, 225));
         draw_legend(arms, views, count, adam_unseen, Rectangle { .x = 830, .y = 570, .width = 400, .height = 140 });
         draw_progress(arms, views, count, generations, adam_seen, Rectangle { .x = MARGIN, .y = 290, .width = 720, .height = VIEW_H - 350 });
         if (steps_down(&arms[shown]))

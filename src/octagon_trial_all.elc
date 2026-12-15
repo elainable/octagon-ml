@@ -6,6 +6,7 @@ struct ScoreJob
     Trial*          trial;
     Opt*            opts;
     long*           seeds;      // when set: opts[0] alone, one init each from here
+    double*         halves;     // when set: each one's two half scores go here too
     double*         scores;
     int             count;
     int             next;
@@ -37,6 +38,10 @@ static func score_worker(void* arg) -> void*
             one.seeds = 1;
             job.scores[i] = Trial::score(&one, job.opts);
         }
+        else if (job.halves)
+        {
+            job.scores[i] = Trial::halves(job.trial, &job.opts[i], job.halves + 2 * i);
+        }
         else
         {
             job.scores[i] = Trial::score(job.trial, &job.opts[i]);
@@ -58,6 +63,14 @@ func Trial::score_all(Trial* self, Opt* opts, double* scores, int count)
 func Trial::score_seeds(Trial* self, Opt* opt, long* seeds, double* scores, int count)
 {
     ScoreJob job = ScoreJob { .trial = self, .opts = opt, .seeds = seeds, .scores = scores, .count = count, .next = 0 };
+
+    ScoreJob::run(&job);
+}
+
+// Runs count optimizers on all cores, keeping each one's two half scores.
+func Trial::halves_all(Trial* self, Opt* opts, double* halves, double* scores, int count)
+{
+    ScoreJob job = ScoreJob { .trial = self, .opts = opts, .halves = halves, .scores = scores, .count = count, .next = 0 };
 
     ScoreJob::run(&job);
 }

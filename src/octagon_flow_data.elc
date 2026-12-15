@@ -18,7 +18,7 @@ struct FlowSet
 }
 
 // fine cells averaged down to CELLS, as finite volumes do
-static func coarsen(Burgers* sim, double* out)
+static func coarsen(Fluid* sim, double* out)
 {
     int per = GRID / CELLS;
 
@@ -35,20 +35,20 @@ static func coarsen(Burgers* sim, double* out)
     }
 }
 
-func FlowSet::make(int count, long first_seed, double nu) -> FlowSet
+func FlowSet::make(int count, long first_seed, Equation eq) -> FlowSet
 {
     FlowSet self = FlowSet { .runs = Mem::alloc::<Flow>(count), .count = count };
 
     for (int r = 0; r < count; r++)
     {
         Rng     rng = Rng::new(first_seed + r);
-        Burgers sim = Burgers::random(nu, &rng);
+        Fluid   sim = Fluid::random(eq, &rng);
 
         for (int f = 0; f < FRAMES; f++)
         {
             if (f > 0)
             {
-                Burgers::advance(&sim, FRAME_DT);
+                Fluid::advance(&sim, FRAME_DT);
             }
 
             coarsen(&sim, self.runs[r].u[f]);

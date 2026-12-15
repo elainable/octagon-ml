@@ -16,6 +16,7 @@ struct Race
     double      error[RACERS][RACE_FRAMES];
     double      scale;
     double      worst;
+    Equation    eq;
     int         seed;
     int         frame;
     int         paused;
@@ -27,13 +28,13 @@ struct Race
 static func Race::restart(Race* self)
 {
     Rng     rng = Rng::new(self.seed);
-    Burgers sim = Burgers::random(0.01, &rng);
+    Fluid   sim = Fluid::random(self.eq, &rng);
 
     for (int f = 0; f < RACE_FRAMES; f++)
     {
         if (f > 0)
         {
-            Burgers::advance(&sim, FRAME_DT);
+            Fluid::advance(&sim, FRAME_DT);
         }
 
         coarsen(&sim, self.truth[f]);
@@ -193,7 +194,7 @@ static func Race::draw_score(Race* self, Rectangle box, int r)
 }
 
 // octagon race [seed]: the simulator and every predictor from the same start.
-func race(int seed)
+func race(int seed, Equation eq)
 {
     MlpNet*    mlp = Mem::box(MlpNet {});
     LocalNet*   local = Mem::box(LocalNet {});
@@ -201,14 +202,14 @@ func race(int seed)
     defer Mem::free(mlp);
     defer Mem::free(local);
 
-    if (!weights_load(MLP_FILE, MlpNet::flat(mlp)) || !weights_load(LOCAL_FILE, LocalNet::flat(local)))
+    if (!weights_load(model_file("mlp", eq), MlpNet::flat(mlp)) || !weights_load(model_file("local", eq), LocalNet::flat(local)))
     {
-        printf("no trained models: run `build/ladder flow` first\n");
+        printf("no trained models: run `build/octagon flow 5000 %s` first\n", Equation::name(eq));
 
         return;
     }
 
-    Race* self = Mem::box(Race { .seed = seed, .ticks_per_frame = 6 });
+    Race* self = Mem::box(Race { .eq = eq, .seed = seed, .ticks_per_frame = 6 });
 
     defer Mem::free(self);
 

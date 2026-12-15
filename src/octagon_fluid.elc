@@ -1,0 +1,195 @@
+#module "./octagon_main.elc"
+
+#define GRID 128
+#define TAU 6.283185307179586
+
+enum Equation
+{
+    Burgers,    // u_t + (u²/2)_x = nu·u_xx: waves steepen into shocks
+    KdV,        // u_t + (u²/2)_x + delta2·u_xxx = 0: waves break up into solitons
+}
+
+func Equation::from(c_string name) -> Equation
+{
+    return strcmp(name, "kdv") == 0 ? Equation::KdV : Equation::Burgers;
+}
+
+func Equation::name(Equation self) -> c_string
+{
+    return self == Equation::KdV ? "kdv" : "burgers";
+}
+
+// A 1D fluid on a periodic [0, 2π). Burgers is solved in finite volumes.
+struct Fluid
+{
+    Equation    eq;
+    double      nu;
+    double      delta2;
+    double      t;
+    double      u[GRID];
+}
+
+// A random start: a drift plus three sine waves, the higher ones weaker.
+func Fluid::random(Equation eq, Rng* rng) -> Fluid
+{
+    // delta2: Zabusky and Kruskal's 0.022², scaled from their [0, 2) to [0, 2π)
+    Fluid   self = Fluid { .eq = eq, .nu = 0.01, .delta2 = 0.0049, .t = 0 };
+    double  dx = TAU / GRID;
+    double  drift = Rng::spread(rng, 0.3);
+
+    for (int i = 0; i < GRID; i++)
+    {
+        self.u[i] = drift;
+    }
+
+    for (int k = 1; k <= 3; k++)
+    {
+        double  amp = Rng::spread(rng, 1) / k;
+        double  phase = TAU * Rng::unit(rng);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            self.u[i] += amp * sin(k * i * dx + phase);
+        }
+    }
+
+    return self;
+}
+
+// Rusanov flux through the face between cells a and b: the average flux plus
+// just enough smearing that a shock does not ring.
+static func face_flux(double a, double b) -> double
+{
+    return 0.25 * (a * a + b * b) - 0.5 * fmax(fabs(a), fabs(b)) * (b - a);
+}
+
+// du/dt of every cell
+static func Fluid::rate(Fluid* self, double* u, double* out)
+{
+    double dx = TAU / GRID;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        double  left = u[(i + GRID - 1) % GRID];
+        double  right = u[(i + 1) % GRID];
+
+        out[i] = -(face_flux(u[i], right) - face_flux(left, u[i])) / dx + self.nu * (right - 2 * u[i] + left) / (dx * dx);
+    }
+}
+
+// Moves on by time, in substeps small enough to stay stable (Heun's method for Burgers).
+func Fluid::advance(Fluid* self, double time)
+{
+    if (self.eq == Equation::KdV)
+    {
+        Fluid::advance_kdv(self, time);
+
+        return;
+    }
+
+    double  dx = TAU / GRID;
+    double  end = self.t + time;
+    double  k1[GRID];
+    double  k2[GRID];
+    double  mid[GRID];
+
+    while (self.t < end)
+    {
+        double fastest = 0.000001;
+
+        for (int i = 0; i < GRID; i++)
+        {
+            fastest = fmax(fastest, fabs(self.u[i]));
+        }
+
+        double h = fmin(fmin(0.4 * dx / fastest, 0.25 * dx * dx / self.nu), end - self.t);
+
+        Fluid::rate(self, self.u, k1);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            mid[i] = self.u[i] + h * k1[i];
+        }
+
+        Fluid::rate(self, mid, k2);
+
+        for (int i = 0; i < GRID; i++)
+        {
+            self.u[i] = 0.5 * (self.u[i] + mid[i] + h * k2[i]);
+        }
+
+        self.t += h;
+    }
+}
+
+// KdV's du/dt with central differences: no shocks form, so no smearing is needed
+static func Fluid::rate_kdv(Fluid* self, double* u, double* out)
+{
+    double dx = TAU / GRID;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        double  l2 = u[(i + GRID - 2) % GRID];
+        double  l1 = u[(i + GRID - 1) % GRID];
+        double  r1 = u[(i + 1) % GRID];
+        double  r2 = u[(i + 2) % GRID];
+        double  flux = (r1 * r1 - l1 * l1) / (4 * dx);
+        double  third = (r2 - 2 * r1 + 2 * l1 - l2) / (2 * dx * dx * dx);
+
+        out[i] = -flux - self.delta2 * third;
+    }
+}
+
+// RK4: u_xxx's modes oscillate, and Heun's method lets those grow
+static func Fluid::advance_kdv(Fluid* self, double time)
+{
+    double  dx = TAU / GRID;
+    double  end = self.t + time;
+    double  k[4][GRID];
+    double  at[GRID];
+    double  part[3] = { 0.5, 0.5, 1 };
+
+    while (self.t < end)
+    {
+        double fastest = 0.000001;
+
+        for (int i = 0; i < GRID; i++)
+        {
+            fastest = fmax(fastest, fabs(self.u[i]));
+        }
+
+        // u_xxx's fastest mode is about 2.6·delta2/dx³; RK4 stays stable below 2.8
+        double h = fmin(fmin(0.4 * dx / fastest, 2 * dx * dx * dx / (2.6 * self.delta2)), end - self.t);
+
+        Fluid::rate_kdv(self, self.u, k[0]);
+
+        for (int s = 0; s < 3; s++)
+        {
+            for (int i = 0; i < GRID; i++)
+            {
+                at[i] = self.u[i] + part[s] * h * k[s][i];
+            }
+
+            Fluid::rate_kdv(self, at, k[s + 1]);
+        }
+
+        for (int i = 0; i < GRID; i++)
+        {
+            self.u[i] += h / 6 * (k[0][i] + 2 * k[1][i] + 2 * k[2][i] + k[3][i]);
+        }
+
+        self.t += h;
+    }
+}
+
+func Fluid::mass(Fluid* self) -> double
+{
+    double sum = 0;
+
+    for (int i = 0; i < GRID; i++)
+    {
+        sum += self.u[i];
+    }
+
+    return sum * TAU / GRID;
+}

@@ -109,6 +109,8 @@ struct Search
     int     judged;     // with fresh partners: a win by decision needs a rematch, a KO does not
     double  ko_margin;  // a win by more than this (log10 score) is a KO
     int     bold;       // every win takes the title; a KO makes the next steps bolder
+    int     rehearse;   // try challengers out in imagined fights first; the best one fights for real
+    int     calibrate;  // with rehearse: learn from real fights what imagined ones are worth
     SearchLog* log;     // every generation goes here too, when set
 }
 
@@ -130,6 +132,8 @@ func Search::new(Trial* trial, double meta_lr, long seed) -> Search
         .judged = 0,
         .ko_margin = 0.01,
         .bold = 0,
+        .rehearse = 0,
+        .calibrate = 0,
         .log = 0,
     };
 }
@@ -387,6 +391,208 @@ static func Search::hardest(Search* self, Opt* champion, int gen, long* picked)
     }
 }
 
+#define REHEARSALS 5
+#define REHEARSAL_SHARE 2
+#define FEATURES 3
+#define MAX_MEMORIES (2 * MAX_GENERATIONS)
+#define TRUST_AFTER 6
+
+// What imagined fights turned out to mean in real ones, so far in this
+// search: a real score ≈ w · (1, late half, late - early) of the imagined one.
+struct Imagination
+{
+    int     count;
+    double  seen[MAX_MEMORIES][FEATURES];
+    double  real[MAX_MEMORIES];
+    double  w[FEATURES];
+    int     fitted;
+}
+
+static func features(double* halves, double* out)
+{
+    out[0] = 1;
+    out[1] = halves[1];
+    out[2] = halves[1] - halves[0];
+}
+
+// The real score an imagined fight stands for. Before there is enough to
+// go on, the imagined score itself.
+func Imagination::predict(Imagination* self, double* halves) -> double
+{
+    double f[FEATURES];
+
+    if (!self.fitted)
+    {
+        return (halves[0] + halves[1]) / 2;
+    }
+
+    features(halves, f);
+
+    return self.w[0] * f[0] + self.w[1] * f[1] + self.w[2] * f[2];
+}
+
+// Keeps one imagined fight with its real score and fits w again (least
+// squares, a little ridge so a few points can't make it wild).
+func Imagination::remember(Imagination* self, double* halves, double real)
+{
+    if (self.count >= MAX_MEMORIES || !(real < 100))
+    {
+        return;
+    }
+
+    features(halves, self.seen[self.count]);
+    self.real[self.count] = real;
+    self.count++;
+
+    if (self.count < TRUST_AFTER)
+    {
+        return;
+    }
+
+    double a[FEATURES][FEATURES + 1];
+
+    memset(a, 0, sizeof(a));
+
+    for (int n = 0; n < self.count; n++)
+    {
+        for (int i = 0; i < FEATURES; i++)
+        {
+            for (int j = 0; j < FEATURES; j++)
+            {
+                a[i][j] += self.seen[n][i] * self.seen[n][j];
+            }
+
+            a[i][FEATURES] += self.seen[n][i] * self.real[n];
+        }
+    }
+
+    for (int i = 0; i < FEATURES; i++)
+    {
+        a[i][i] += 0.000001 * self.count;
+    }
+
+    // Gaussian elimination with partial pivoting
+    for (int col = 0; col < FEATURES; col++)
+    {
+        int pivot = col;
+
+        for (int r = col + 1; r < FEATURES; r++)
+        {
+            if (fabs(a[r][col]) > fabs(a[pivot][col]))
+            {
+                pivot = r;
+            }
+        }
+
+        for (int j = 0; j <= FEATURES; j++)
+        {
+            double tmp = a[col][j];
+
+            a[col][j] = a[pivot][j];
+            a[pivot][j] = tmp;
+        }
+
+        for (int r = 0; r < FEATURES; r++)
+        {
+            if (r != col)
+            {
+                double f = a[r][col] / a[col][col];
+
+                for (int j = col; j <= FEATURES; j++)
+                {
+                    a[r][j] -= f * a[col][j];
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < FEATURES; i++)
+    {
+        self.w[i] = a[i][FEATURES] / a[i][i];
+    }
+
+    self.fitted = 1;
+}
+
+// How much of the coach's step counter k takes for weight j of an Opt:
+// 0 all of it, 1 all of it twice as hard, 2 only the game plan, 3 only the
+// activation, 4 only the optimizer's correction.
+static func counter_share(int k, int j) -> double
+{
+    int plan = j >= 3 * F_HIDDEN && j < 3 * F_HIDDEN + 2;
+    int act = j >= 3 * F_HIDDEN + 2;
+
+    switch (k)
+    {
+        case 0:
+            return 1;
+        case 1:
+            return 2;
+        case 2:
+            return plan;
+        case 3:
+            return act;
+        default:
+            return !plan && !act;
+    }
+}
+
+// Image training: REHEARSALS counters to the coach's step (see
+// counter_share), each tried in a fight 1/REHEARSAL_SHARE as long on the
+// same partners: half a fight, since a short one only sees who starts fast.
+// With a mind, the champion imagines its fight too (last in halves), and the
+// counter whose imagined fight stands for the best real score is picked.
+// The pick goes into pick; gives its index.
+static func Search::rehearse(Search* self, Opt* champion, Opt* challenger, Imagination* mind, double* halves, Opt* pick) -> int
+{
+    Opt             tries[REHEARSALS + 1];
+    double          scores[REHEARSALS + 1];
+    Trial           imagined = *self.trial;
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+
+    imagined.steps = self.trial.steps / REHEARSAL_SHARE;
+
+    for (int k = 0; k < REHEARSALS; k++)
+    {
+        Slice<double> w = Opt::flat(&tries[k]);
+
+        for (int j = 0; j < w.len; j++)
+        {
+            w[j] = from[j] + counter_share(k, j) * (to[j] - from[j]);
+        }
+    }
+
+    if (!mind)
+    {
+        Trial::score_all(&imagined, tries, scores, REHEARSALS);
+    }
+    else
+    {
+        tries[REHEARSALS] = *champion;
+        Trial::halves_all(&imagined, tries, halves, scores, REHEARSALS + 1);
+
+        for (int k = 0; k < REHEARSALS; k++)
+        {
+            scores[k] = Imagination::predict(mind, halves + 2 * k);
+        }
+    }
+
+    int best = 0;
+
+    for (int k = 1; k < REHEARSALS; k++)
+    {
+        if (scores[k] < scores[best])
+        {
+            best = k;
+        }
+    }
+
+    *pick = tries[best];
+
+    return best;
+}
+
 // Leaves the last champion in champion and gives its score, always on the
 // trial's own fixed inits.
 // rungs[0] is Adam; rungs[rung] is the trainer now. Only LadderDown and
@@ -410,10 +616,14 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
     Trial       sparring = *fixed;
     long        picked[HARD_POOL];
     double      boldness = 1;
+    Imagination* mind = Mem::box(Imagination {});
+    double      halves[2 * (REHEARSALS + 1)];
+
     double      best = Trial::score(fixed, champion);
     int         wins = 0;
 
     defer Mem::free(rungs);
+    defer Mem::free(mind);
     defer Moments::free(&st);
     defer Moments::free(&act_st);
 
@@ -477,6 +687,15 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
         Search::hold(self, &challenger, champion);
 
+        Opt plain = challenger;
+        Opt pick;
+        int picked = 0;
+
+        if (self.rehearse)
+        {
+            picked = Search::rehearse(self, champion, &challenger, self.calibrate ? mind : 0, halves, &pick);
+        }
+
         if (self.exact)
         {
             Search::fit_style(champion, &challenger);
@@ -484,8 +703,21 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
         int     k = mode == Mode::LadderGrow ? challengers_at(gen) : 1;
         double  score;
+        double  both[2];
 
-        if (self.exact)
+        // image training only ever adds a chance: the coach's own step always
+        // fights, and the counter picked in imagination fights beside it
+        if (self.rehearse && picked != 0)
+        {
+            Opt pair[2];
+
+            pair[0] = plain;
+            pair[1] = pick;
+            Trial::score_all(self.trial, pair, both, 2);
+            challenger = both[1] < both[0] ? pick : plain;
+            score = fmin(both[0], both[1]);
+        }
+        else if (self.exact)
         {
             score = Search::spar(self, champion, &challenger);
         }
@@ -496,6 +728,18 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         else
         {
             score = Trial::score(self.trial, &challenger);
+        }
+
+        // what the imagined fights that also happened for real turned out to be worth
+        if (self.rehearse && self.calibrate)
+        {
+            Imagination::remember(mind, halves + 2 * REHEARSALS, best);
+            Imagination::remember(mind, halves, picked != 0 ? both[0] : score);
+
+            if (picked != 0)
+            {
+                Imagination::remember(mind, halves + 2 * picked, both[1]);
+            }
         }
 
         Bout bout = score < best ? Bout::KO : Bout::Lost;

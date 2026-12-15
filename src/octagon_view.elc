@@ -5,7 +5,7 @@
 // What the window shows: the live simulation and the history behind it.
 struct View
 {
-    Burgers     sim;
+    Fluid     sim;
     int         seed;
     int         paused;
     double      speed;      // simulated time per frame
@@ -18,7 +18,10 @@ static func View::restart(View* self)
 {
     Rng rng = Rng::new(self.seed);
 
-    self.sim = Burgers::random(self.sim.nu, &rng);
+    double nu = self.sim.nu;
+
+    self.sim = Fluid::random(self.sim.eq, &rng);
+    self.sim.nu = nu;
     self.scale = 0.000001;
 
     for (int i = 0; i < GRID; i++)
@@ -106,14 +109,14 @@ static func View::draw_wave(View* self, Rectangle box)
 
 static func View::draw_text(View* self)
 {
-    DrawText(TextFormat("t %.2f   nu %.4f   mass %+.5f   seed %d   speed %.3f%s", self.sim.t, self.sim.nu, Burgers::mass(&self.sim), self.seed, self.speed, self.paused ? "   paused" : ""), MARGIN, 18, 20, rgb(220, 220, 225));
+    DrawText(TextFormat("t %.2f   nu %.4f   mass %+.5f   seed %d   speed %.3f%s", self.sim.t, self.sim.nu, Fluid::mass(&self.sim), self.seed, self.speed, self.paused ? "   paused" : ""), MARGIN, 18, 20, rgb(220, 220, 225));
     DrawText("space pause   R new start   up/down viscosity   left/right speed", MARGIN, VIEW_H - 30, 18, rgb(120, 120, 130));
     DrawText("u(x) now", MARGIN, 52, 16, rgb(120, 120, 130));
     DrawText("history (newest on top)", MARGIN, 300, 16, rgb(120, 120, 130));
 }
 
 // octagon view [seed]: the simulator, live in a window.
-func view(int seed)
+func view(int seed, Equation eq)
 {
     View self = View {
         .seed = seed,
@@ -123,8 +126,9 @@ func view(int seed)
     };
 
     self.sim.nu = 0.01;
+    self.sim.eq = eq;
     SetTraceLogLevel(LOG_WARNING);
-    InitWindow(VIEW_W, VIEW_H, "octagon: Burgers");
+    InitWindow(VIEW_W, VIEW_H, "octagon: fluid");
     SetTargetFPS(60);
 
     Image image = GenImageColor(GRID, HISTORY, rgb(18, 18, 22));
@@ -146,7 +150,7 @@ func view(int seed)
 
         if (!self.paused)
         {
-            Burgers::advance(&self.sim, self.speed);
+            Fluid::advance(&self.sim, self.speed);
             View::record(&self);
         }
 

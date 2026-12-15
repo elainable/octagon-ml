@@ -1,7 +1,14 @@
 #module "./octagon_main.elc"
 
-#define MLP_FILE "build/flow_mlp.bin"
-#define LOCAL_FILE "build/flow_local.bin"
+// where a trained model of kind ("mlp", "local") for eq is kept
+func model_file(c_string kind, Equation eq) -> c_string
+{
+    static char path[128];
+
+    snprintf(path, sizeof(path), "build/flow_%s_%s.bin", kind, Equation::name(eq));
+
+    return path;
+}
 
 enum PredictorKind
 {

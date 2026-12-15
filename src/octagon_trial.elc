@@ -100,8 +100,9 @@ static func Trial::score_spring(Trial* self, Opt* opt) -> double
 }
 
 // Trains the fluid's A from seed with opt, adding each step's log10
-// minibatch loss to sum. 0 when training blew up.
-static func Trial::train_flow(Trial* self, Opt* opt, long seed, LocalNet* net, double* sum) -> int
+// minibatch loss to sum and, when given, to halves[0] or halves[1] by which
+// half of the run it is in. 0 when training blew up.
+static func Trial::train_flow(Trial* self, Opt* opt, long seed, LocalNet* net, double* sum, double* halves) -> int
 {
     LocalNet    grad;
     Moments     st = Moments::new(LocalNet::flat(net).len);
@@ -123,10 +124,45 @@ static func Trial::train_flow(Trial* self, Opt* opt, long seed, LocalNet* net, d
         }
 
         *sum += log10(loss);
+
+        if (halves)
+        {
+            halves[2 * k >= self.steps] += log10(loss);
+        }
+
         Opt::step(opt, &st, LocalNet::flat(net), LocalNet::flat(&grad), self.lr);
     }
 
     return 1;
+}
+
+// The fight in two halves: the mean log10 loss of the first and of the
+// second half of the run, over the trial's inits, into halves. Gives the
+// mean over all of it, as Trial::score does.
+func Trial::halves(Trial* self, Opt* opt, double* halves) -> double
+{
+    LocalNet    net;
+    double      sum = 0;
+    int         first = (self.steps + 1) / 2;
+
+    halves[0] = 0;
+    halves[1] = 0;
+
+    for (int s = 0; s < self.seeds; s++)
+    {
+        if (!Trial::train_flow(self, opt, Trial::seed_of(self, s), &net, &sum, halves))
+        {
+            halves[0] = 1000;
+            halves[1] = 1000;
+
+            return 1000;
+        }
+    }
+
+    halves[0] /= self.seeds * first;
+    halves[1] /= self.seeds * (self.steps - first);
+
+    return sum / (self.seeds * self.steps);
 }
 
 // The mean log10 minibatch loss over the whole run: how fast A gets there
@@ -138,7 +174,7 @@ static func Trial::score_flow(Trial* self, Opt* opt) -> double
 
     for (int s = 0; s < self.seeds; s++)
     {
-        if (!Trial::train_flow(self, opt, Trial::seed_of(self, s), &net, &sum))
+        if (!Trial::train_flow(self, opt, Trial::seed_of(self, s), &net, &sum, 0))
         {
             return 1000;
         }
@@ -283,7 +319,7 @@ func Trial::check(Trial* self, Opt* opt) -> double
 
     for (int s = 0; s < unseen.seeds; s++)
     {
-        Trial::train_flow(&unseen, opt, unseen.first_seed + s, &net, &unused);
+        Trial::train_flow(&unseen, opt, unseen.first_seed + s, &net, &unused, 0);
         sum += Trial::test_error(self, &net, opt.act);
     }
 

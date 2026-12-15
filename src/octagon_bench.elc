@@ -13,6 +13,8 @@ struct Arm
     int         hard;       // partners the champion struggles with (see Search.hard)
     int         judged;     // decisions need a rematch, KOs don't (see Search.judged)
     int         bold;       // a KO makes the next steps bolder (see Search.bold)
+    int         rehearse;   // imagined fights pick the challenger (see Search.rehearse)
+    int         calibrate;  // imagination learns from real fights (see Search.calibrate)
 }
 
 #define RETUNE_SCALES 8
@@ -140,8 +142,9 @@ func tune_adam(Trial* trial, double* seen, double* unseen)
 static func bench_arms(Arm* arms, int count, int discards, int seeds, int generations, int horizon, c_string task)
 {
     int         flow = strcmp(task, "spring") != 0;
-    FlowSet     train = FlowSet::make(flow ? 200 : 0, 1, 0.01);
-    FlowSet     test = FlowSet::make(flow ? 50 : 0, 100000, 0.01);
+    Equation    eq = Equation::from(task);
+    FlowSet     train = FlowSet::make(flow ? 200 : 0, 1, eq);
+    FlowSet     test = FlowSet::make(flow ? 50 : 0, 100000, eq);
     Trial       trial = flow ? Trial::flow(horizon, &train, &test) : Trial::spring(horizon);
     double      seen[MAX_ARMS][MAX_SEEDS];
     double      unseen[MAX_ARMS][MAX_SEEDS];
@@ -158,7 +161,7 @@ static func bench_arms(Arm* arms, int count, int discards, int seeds, int genera
         seeds = MAX_SEEDS;
     }
 
-    printf("task %s, %d seeds, %d generations, %d steps per A\n", flow ? "flow" : "spring", seeds, generations, horizon);
+    printf("task %s, %d seeds, %d generations, %d steps per A\n", flow ? Equation::name(eq) : "spring", seeds, generations, horizon);
     double  adam_seen;
     double  adam_unseen;
 
@@ -179,6 +182,8 @@ static func bench_arms(Arm* arms, int count, int discards, int seeds, int genera
             search.hard = arms[a].hard;
             search.judged = arms[a].judged;
             search.bold = arms[a].bold;
+            search.rehearse = arms[a].rehearse;
+            search.calibrate = arms[a].calibrate;
             seen[a][s] = Search::run(&search, arms[a].mode, generations, &opt);
             unseen[a][s] = Trial::check(&trial, &opt);
             act_only[a][s] = arms[a].coaches ? adam_with(&trial, opt.act) : 0;
@@ -271,7 +276,7 @@ func bench(int seeds, int generations, int horizon, c_string task)
 }
 
 // Only the arms that matter for the ladders that step down, over more generations.
-func duel(int seeds, int generations, int horizon)
+func duel(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[5] = {
         Arm { .name = "discard 0.04", .mode = Mode::Discard, .meta_lr = 0.04 },
@@ -281,11 +286,11 @@ func duel(int seeds, int generations, int horizon)
         Arm { .name = "ladder-grow", .mode = Mode::LadderGrow, .meta_lr = 0.02 },
     };
 
-    bench_arms(arms, 5, 2, seeds, generations, horizon, "flow");
+    bench_arms(arms, 5, 2, seeds, generations, horizon, task);
 }
 
 // ES coaches against seconds that the fighter can overrule (Search::spar).
-func coach(int seeds, int generations, int horizon)
+func coach(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[6] = {
         Arm { .name = "ES discard", .mode = Mode::Discard, .meta_lr = 0.04 },
@@ -296,11 +301,11 @@ func coach(int seeds, int generations, int horizon)
         Arm { .name = "2nd ladder-dn", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1 },
     };
 
-    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+    bench_arms(arms, 6, 4, seeds, generations, horizon, task);
 }
 
 // The same partners every time against new ones every generation.
-func partners(int seeds, int generations, int horizon)
+func partners(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[6] = {
         Arm { .name = "ES same", .mode = Mode::Discard, .meta_lr = 0.04 },
@@ -311,12 +316,12 @@ func partners(int seeds, int generations, int horizon)
         Arm { .name = "2nd ldr-dn fr", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1 },
     };
 
-    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+    bench_arms(arms, 6, 4, seeds, generations, horizon, task);
 }
 
 // Fighters that come with everything: new partners, a game plan and more
 // than one coach, against the old way.
-func full(int seeds, int generations, int horizon)
+func full(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[6] = {
         Arm { .name = "ES old", .mode = Mode::Discard, .meta_lr = 0.04 },
@@ -327,37 +332,60 @@ func full(int seeds, int generations, int horizon)
         Arm { .name = "2nd ldr-dn all", .mode = Mode::LadderDown, .meta_lr = 0.02, .exact = 1, .fresh = 1, .plan = 1, .coaches = 1 },
     };
 
-    bench_arms(arms, 6, 4, seeds, generations, horizon, "flow");
+    bench_arms(arms, 6, 4, seeds, generations, horizon, task);
 }
 
 // ES all hard alone, with the fair baseline: Adam re-tuned for the activation it found.
-func baseline(int seeds, int generations, int horizon)
+func baseline(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[1] = {
         Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
     };
 
-    bench_arms(arms, 1, 1, seeds, generations, horizon, "flow");
+    bench_arms(arms, 1, 1, seeds, generations, horizon, task);
 }
 
 // ES all hard, with and without rematches for wins by decision.
-func judged(int seeds, int generations, int horizon)
+func judged(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[2] = {
         Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
         Arm { .name = "ES hard judged", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .judged = 1 },
     };
 
-    bench_arms(arms, 2, 1, seeds, generations, horizon, "flow");
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
 }
 
 // ES all hard, and the same where a KO makes the fighter bolder.
-func bold(int seeds, int generations, int horizon)
+func bold(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[2] = {
         Arm { .name = "ES all hard", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1 },
         Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
     };
 
-    bench_arms(arms, 2, 1, seeds, generations, horizon, "flow");
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// The bold gym, and the same with image training before every fight.
+func rehearse(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
+        Arm { .name = "ES rehearse", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .rehearse = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// The bold gym against image training that can only add a chance and
+// learns from real fights.
+func calibrate(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
+        Arm { .name = "ES rehearse+", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .rehearse = 1, .calibrate = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
 }

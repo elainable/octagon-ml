@@ -61,10 +61,10 @@ static func train_local(LocalNet* net, FlowSet* set, int steps, Rng* rng)
 
 // octagon flow [steps]: trains both As with Adam, saves them for `ladder race`,
 // and measures every model on runs none of them saw.
-func flow_bench(int steps)
+func flow_bench(int steps, Equation eq)
 {
-    FlowSet     train = FlowSet::make(200, 1, 0.01);
-    FlowSet     test = FlowSet::make(50, 100000, 0.01);
+    FlowSet     train = FlowSet::make(200, 1, eq);
+    FlowSet     test = FlowSet::make(50, 100000, eq);
     Rng         rng = Rng::new(7);
     MlpNet*    mlp = Mem::box(MlpNet {});
     LocalNet*   local = Mem::box(LocalNet {});
@@ -77,8 +77,8 @@ func flow_bench(int steps)
     printf("data: %d train runs, %d test runs, %d frames each\n\n", train.count, test.count, FRAMES);
     train_mlp(mlp, &train, steps, &rng);
     train_local(local, &train, steps, &rng);
-    weights_save(MLP_FILE, MlpNet::flat(mlp));
-    weights_save(LOCAL_FILE, LocalNet::flat(local));
+    weights_save(model_file("mlp", eq), MlpNet::flat(mlp));
+    weights_save(model_file("local", eq), LocalNet::flat(local));
 
     Predictor models[MODELS] = {
         Predictor { .name = "still", .kind = PredictorKind::Still },
@@ -123,5 +123,7 @@ func flow_bench(int steps)
         printf("%2d steps (t=%.1f)        %7.4f  %7.4f  %7.4f\n", horizons[h], 0.1 * horizons[h], rolled[0][h], rolled[1][h], rolled[2][h]);
     }
 
-    printf("\nsaved %s and %s for `ladder race`\n", MLP_FILE, LOCAL_FILE);
+    // model_file hands back the same buffer each time, so one name per printf
+    printf("\nsaved %s", model_file("mlp", eq));
+    printf(" and %s for `octagon race`\n", model_file("local", eq));
 }

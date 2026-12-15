@@ -14,7 +14,7 @@
 #include "./octagon_rng.elc"
 #include "./octagon_spring.elc"
 #include "./octagon_spring_back.elc"
-#include "./octagon_burgers.elc"
+#include "./octagon_fluid.elc"
 #include "./octagon_flow_data.elc"
 #include "./octagon_flow_mlp.elc"
 #include "./octagon_flow_local.elc"
@@ -38,20 +38,23 @@ static func arg(int argc, c_string* argv, int i, int fallback) -> int
 
 static func usage()
 {
+    printf("eq is burgers (the default) or kdv\n\n");
     printf("octagon spring [generations] [horizon]               discard vs ladder once on the spring, then a long run\n");
-    printf("octagon bench [seeds] [generations] [horizon] [flow|spring]   every arm from many seeds\n");
-    printf("octagon duel [seeds] [generations] [horizon]         discard vs ladder, ladder-down, ladder-grow, longer\n");
-    printf("octagon coach [seeds] [generations] [horizon]        ES coach vs a second the fighter can overrule\n");
-    printf("octagon partners [seeds] [generations] [horizon]     the same sparring partners vs new ones every generation\n");
-    printf("octagon full [seeds] [generations] [horizon]         new partners + game plan + several coaches, against the old way\n");
-    printf("octagon baseline [seeds] [generations] [horizon]     ES all hard against Adam re-tuned for the activation it found\n");
-    printf("octagon judged [seeds] [generations] [horizon]       ES all hard with and without rematches after a decision\n");
-    printf("octagon bold [seeds] [generations] [horizon]         ES all hard, and the same with a KO making it bolder\n");
+    printf("octagon bench [seeds] [generations] [horizon] [burgers|kdv|spring]   every arm from many seeds\n");
+    printf("octagon duel [seeds] [generations] [horizon] [eq]         discard vs ladder, ladder-down, ladder-grow, longer\n");
+    printf("octagon coach [seeds] [generations] [horizon] [eq]        ES coach vs a second the fighter can overrule\n");
+    printf("octagon partners [seeds] [generations] [horizon] [eq]     the same sparring partners vs new ones every generation\n");
+    printf("octagon full [seeds] [generations] [horizon] [eq]         new partners + game plan + several coaches, against the old way\n");
+    printf("octagon baseline [seeds] [generations] [horizon] [eq]     ES all hard against Adam re-tuned for the activation it found\n");
+    printf("octagon judged [seeds] [generations] [horizon] [eq]       ES all hard with and without rematches after a decision\n");
+    printf("octagon bold [seeds] [generations] [horizon] [eq]         ES all hard, and the same with a KO making it bolder\n");
+    printf("octagon rehearse [seeds] [generations] [horizon] [eq] the bold gym, and the same with image training\n");
+    printf("octagon calibrate [seeds] [generations] [horizon] [eq] image training, and the same learning from real fights\n");
     printf("octagon gradcheck [horizon] [lr x] [window]          does the second's gradient point the right way\n");
-    printf("octagon view [seed]                                  the fluid simulator in a window\n");
-    printf("octagon flow [steps]                                 both As learn the fluid; how well they predict\n");
-    printf("octagon race [seed]                                  the simulator and every predictor, side by side\n");
-    printf("octagon watch [full|ladder] [generations] [horizon]  a bench drawn as it runs, round after round\n");
+    printf("octagon view [seed] [eq]                                  the fluid simulator in a window\n");
+    printf("octagon flow [steps] [eq]                                 both As learn the fluid; how well they predict\n");
+    printf("octagon race [seed] [eq]                                  the simulator and every predictor, side by side\n");
+    printf("octagon watch [full|ladder] [generations] [horizon] [eq]  a bench drawn as it runs, round after round\n");
 }
 
 func main(int argc, c_string* argv) -> int
@@ -64,48 +67,56 @@ func main(int argc, c_string* argv) -> int
     }
     else if (strcmp(command, "bench") == 0)
     {
-        bench(arg(argc, argv, 2, 5), arg(argc, argv, 3, 15), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "flow");
+        bench(arg(argc, argv, 2, 5), arg(argc, argv, 3, 15), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "view") == 0)
     {
-        view(arg(argc, argv, 2, 1));
+        view(arg(argc, argv, 2, 1), Equation::from(argc > 3 ? argv[3] : "burgers"));
     }
     else if (strcmp(command, "flow") == 0)
     {
-        flow_bench(arg(argc, argv, 2, 5000));
+        flow_bench(arg(argc, argv, 2, 5000), Equation::from(argc > 3 ? argv[3] : "burgers"));
     }
     else if (strcmp(command, "duel") == 0)
     {
-        duel(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        duel(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "coach") == 0)
     {
-        coach(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        coach(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "partners") == 0)
     {
-        partners(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        partners(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "full") == 0)
     {
-        full(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        full(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "baseline") == 0)
     {
-        baseline(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        baseline(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "judged") == 0)
     {
-        judged(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        judged(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "bold") == 0)
     {
-        bold(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200));
+        bold(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "rehearse") == 0)
+    {
+        rehearse(arg(argc, argv, 2, 20), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "calibrate") == 0)
+    {
+        calibrate(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "gradcheck") == 0)
     {
-        FlowSet train = FlowSet::make(200, 1, 0.01);
-        FlowSet test = FlowSet::make(50, 100000, 0.01);
+        FlowSet train = FlowSet::make(200, 1, Equation::Burgers);
+        FlowSet test = FlowSet::make(50, 100000, Equation::Burgers);
         Trial   trial = Trial::flow(arg(argc, argv, 2, 200), &train, &test);
 
         trial.lr = 0.001 * arg(argc, argv, 3, 8);
@@ -113,11 +124,11 @@ func main(int argc, c_string* argv) -> int
     }
     else if (strcmp(command, "watch") == 0)
     {
-        watch(argc > 2 ? argv[2] : "full", arg(argc, argv, 3, 15), arg(argc, argv, 4, 200));
+        watch(argc > 2 ? argv[2] : "full", arg(argc, argv, 3, 15), arg(argc, argv, 4, 200), Equation::from(argc > 5 ? argv[5] : "burgers"));
     }
     else if (strcmp(command, "race") == 0)
     {
-        race(arg(argc, argv, 2, 100000));
+        race(arg(argc, argv, 2, 100000), Equation::from(argc > 3 ? argv[3] : "burgers"));
     }
     else
     {
