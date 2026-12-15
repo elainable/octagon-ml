@@ -93,6 +93,8 @@ half of an imagined fight over the early one.
 **20 searches each, 40 generations** (`octagon bold 20 40 200 kdv`). KdV is
 harder: the plain predictors fall apart after a few seconds.
 
+![KdV: smooth waves break up into solitons that pass through each other](docs/kdv.png)
+
 | | unseen score | vs tuned Adam |
 |---|---|---|
 | Adam, lr tuned | -2.854 | |
