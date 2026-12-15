@@ -1,0 +1,2 @@
+# GitHub does not know elc yet; its syntax is close enough to C to color it as C
+*.elc       linguist-language=C
