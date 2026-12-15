@@ -6,13 +6,15 @@ octagon-ml searches for a better way to train a small neural network: its
 optimizer, its learning-rate game plan and its activation function. The
 search runs like a fight gym. A champion defends its title against
 challengers, coaches correct the fighters, sparring partners change every
-round, and a fighter who wins by KO gets bolder.
+round, a fighter who wins by KO gets bolder, and before every fight the
+fighter goes through its counters in its head.
 
 On a 1D fluid (Burgers' equation) the gym finds a recipe that cuts the
 prediction error of the network about **4× below Adam with a tuned learning
-rate**, measured on starts it never trained on. Across 20 independent
-searches it keeps finding the same kind of activation function and the same
-game plan.
+rate**, measured on starts it never trained on (20 searches), and about 4.4×
+with image training in a first short run (5 searches). Across independent
+searches, and on a second equation (KdV), it keeps finding the same kind of
+activation function.
 
 Everything is written in [elc](https://github.com/elainable/elc), a C-like
 language that compiles to C99: the fluid simulator, the networks and their
@@ -33,12 +35,15 @@ hand-derived backprop, the search, and the windows below.
 | sparring partners | the network's random starts; new ones every round, so nobody wins by memorizing a few |
 | hard sparring | of 8 new partners, fight the 2 the champion struggles with most |
 | KO vs decision | any win takes the title; a KO (a big margin) makes the next challenger's step 1.5× bolder, a loss calms it back down |
+| image training | before the fight, five counters to the coach's advice (all of it, all of it harder, only the game plan, only the activation, only the optimizer) are fought in the fighter's head, in half-length fights against tonight's partners |
+| trusting your head | the best imagined counter fights for real beside the coach's plain challenger, never instead of it, so imagining wrong costs nothing; what imagined fights turned out to mean in real ones is learned as the search goes |
 
 The network A is the "student": a tiny net (385 weights) that sees a cell of
 the fluid and its 2 neighbors on each side and predicts how the cell changes in
 0.1 s. The same net runs at every cell, like a learned finite-difference
-scheme. It learns from a Burgers simulator (finite volumes, Rusanov flux) that
-forms shocks.
+scheme. It learns from a fluid simulator: Burgers (finite volumes, Rusanov flux),
+where waves steepen into shocks, or KdV (the Zabusky–Kruskal setup), where
+they break up into solitons.
 
 ![the simulator (white) and three predictors on a start none of them saw](docs/race.png)
 
@@ -67,6 +72,37 @@ standard errors, seed by seed.
   of its straight part taken out. And most end their learning rate lower than
   they start it (15 of 20 without boldness, 14 of 20 with it).
 
+### Image training
+
+**5 searches each, 40 generations** (`octagon calibrate`), a first look:
+
+| | unseen score | vs tuned Adam |
+|---|---|---|
+| bold gym | -4.314 ± 0.058 | -0.508 |
+| bold gym with image training | **-4.454 ± 0.052** | **-0.648 (≈ 4.4× lower error)** |
+
+It won 4 of 5 searches (-0.140 ± 0.089, not yet beyond 2 standard errors) and
+its searches spread far less (± 0.019 on the searched starts against
+± 0.078). Its champions beat Adam re-tuned for their own activation by
+-0.180 ± 0.061. The learned imagination predicts a real fight's score from an
+imagined one about 9× better than guessing, and it learned to weigh the late
+half of an imagined fight over the early one.
+
+### A second equation: KdV
+
+**20 searches each, 40 generations** (`octagon bold 20 40 200 kdv`). KdV is
+harder: the plain predictors fall apart after a few seconds.
+
+| | unseen score | vs tuned Adam |
+|---|---|---|
+| Adam, lr tuned | -2.854 | |
+| gym | -3.114 ± 0.009 | -0.260 (≈ 1.8× lower error) |
+| bold gym | -3.117 ± 0.010 | -0.263 |
+
+On KdV boldness makes no difference (11 of 20). The champions again beat Adam
+re-tuned for their own activation (-0.033 ± 0.006), and they find the same
+kind of activation as on Burgers: `l` ≥ 0.8 in all 20 searches.
+
 ### What did not work
 
 The first idea was a ladder: a beaten champion is not thrown away but
@@ -86,6 +122,13 @@ the searched starts, but it never found the activation.
 Wins by decision that need a rematch (`octagon judged`) made champions more
 solid but slowed down big changes of style; overall the same.
 
+Rankings (contenders under the champion, a league among the top, monsters
+skipping the line), scoring fights round by round with stoppages, and
+composure (a step that shortens when the loss suddenly jumps) did not make
+the champion any stronger, and were taken out. So was the first image
+training: short imagined fights only see who starts fast, and letting the
+imagined pick replace the plain challenger made a wrong guess costly.
+
 ## Build
 
 Needs [elc](https://github.com/elainable/elc) (`elcc` in `PATH`), gcc,
@@ -101,45 +144,48 @@ build/octagon
 ## Commands
 
 ```
-build/octagon watch [full|ladder] [generations] [horizon]   a bench drawn as it runs, round after round
-build/octagon bold [seeds] [generations] [horizon]          the headline result
-build/octagon baseline [seeds] [generations] [horizon]      against Adam re-tuned for the found activation
-build/octagon full [seeds] [generations] [horizon]          old way vs everything, and the ladders
-build/octagon flow [steps]                                   train the predictors once and save them
-build/octagon race [seed]                                    the simulator and every predictor, side by side
-build/octagon view [seed]                                    the fluid simulator alone
+build/octagon watch [full|ladder] [generations] [horizon] [eq]   a bench drawn as it runs, round after round
+build/octagon bold [seeds] [generations] [horizon] [eq]          the headline result
+build/octagon calibrate [seeds] [generations] [horizon] [eq]     image training against the bold gym (about 2 minutes)
+build/octagon baseline [seeds] [generations] [horizon] [eq]      against Adam re-tuned for the found activation
+build/octagon full [seeds] [generations] [horizon] [eq]          old way vs everything, and the ladders
+build/octagon flow [steps] [eq]                                   train the predictors once and save them
+build/octagon race [seed] [eq]                                    the simulator and every predictor, side by side
+build/octagon view [seed] [eq]                                    the fluid simulator alone
 ```
 
-`build/octagon` with no command lists the rest (the ladder, coach, partner and
-judging benches, and a spring PINN where it all started).
+`eq` is `burgers` (the default) or `kdv`. `build/octagon` with no command
+lists the rest (the ladder, coach, partner and judging benches, and a spring
+PINN where it all started).
 
 ## Files
 
 | | |
 |---|---|
-| `src/octagon_search.elc` | the gym: champion, challenger, coaches, ladders, sparring, KO and decision |
+| `src/octagon_search.elc` | the gym: champion, challenger, coaches, ladders, sparring, KO and decision, image training |
 | `src/octagon_opt.elc` | a fighter: the optimizer, its game plan and A's activation |
 | `src/octagon_trial.elc` | scoring a fighter by training A with it |
 | `src/octagon_bench.elc` | every bench and its statistics |
-| `src/octagon_burgers.elc` | the fluid simulator |
+| `src/octagon_fluid.elc` | the fluid simulator: Burgers and KdV |
 | `src/octagon_flow_local.elc` | A, the local net, with its backprop |
 | `src/octagon_watch.elc`, `octagon_race.elc`, `octagon_view.elc` | the windows |
 
 ## Limits
 
-One small problem, a tiny network and short training runs. Whether the found
-activation and plan help on larger grids, other equations or longer training
-is not tested yet.
+Two small 1D problems, a tiny network and short training runs. Whether the
+found activation and plan help on larger grids, in 2D or 3D, or over longer
+training is not tested yet. The image training numbers come from 5 searches.
 
 ## How it was made
 
 Made by yaeju and Claude (Anthropic) together.
 
 The ideas and every rule of the gym (champions, the ladder, seconds,
-sparring, hard partners, KO and decision) are yaeju's, mostly worked out by
+sparring, hard partners, KO and decision, image training that only ever adds
+a chance and is about counters) are yaeju's, mostly worked out by
 thinking about how UFC fighters train. Claude wrote most of the code and
-worked out how to turn each rule into something that runs: the Burgers
-simulator, the networks' hand-derived backprop, the ES coach and the second's
+worked out how to turn each rule into something that runs: the Burgers and
+KdV simulators, the networks' hand-derived backprop, the ES coach and the second's
 gradient, the benches and their statistics, the windows and the SIMD speedup.
 yaeju decided what to test next by watching the benches run.
 
