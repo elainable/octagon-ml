@@ -18,7 +18,7 @@ Everything is written in [elc](https://github.com/elainable/elc), a C-like
 language that compiles to C99: the fluid simulator, the networks and their
 hand-derived backprop, the search, and the windows below.
 
-![the gym, live: every way of searching, round after round](docs/watch.png)
+![the gym, live: every way of searching, round after round](docs/watch.gif)
 
 ## The gym
 
