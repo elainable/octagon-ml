@@ -373,9 +373,9 @@ static func watch_set(c_string set, WatchArm* arms) -> int
     if (strcmp(set, "legends") == 0)
     {
         arms[0] = WatchArm { .name = "random search", .mode = Mode::Discard, .random = 1, .color = rgb(90, 170, 255) };
-        arms[1] = WatchArm { .name = "Korean Zombie", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
-        arms[2] = WatchArm { .name = "Oliveira", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3, .color = rgb(110, 220, 140) };
-        arms[3] = WatchArm { .name = "Stun Gun", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3, .color = rgb(190, 140, 255) };
+        arms[1] = WatchArm { .name = "The Brawler", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
+        arms[2] = WatchArm { .name = "The Shapeshifter", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3, .color = rgb(110, 220, 140) };
+        arms[3] = WatchArm { .name = "Back Spin", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3, .color = rgb(190, 140, 255) };
 
         return 4;
     }

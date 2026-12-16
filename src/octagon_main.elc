@@ -57,7 +57,7 @@ static func usage()
     printf("octagon steady [seeds] [generations] [horizon] [eq]  the sized KO gym, and the same with no title fights\n");
     printf("octagon chances [seeds] [generations] [horizon] [eq] the sized KO gym, and the same with eight chances a generation\n");
     printf("octagon jumps [seeds] [generations] [horizon] [eq]   the many-chances gym, printing every leap and what changed\n");
-    printf("octagon oliveira [seeds] [generations] [horizon] [eq] Oliveira against random search, Stun Gun beside them\n");
+    printf("octagon leaps [seeds] [generations] [horizon] [eq]    The Shapeshifter against random search, Back Spin beside them\n");
     printf("octagon gradcheck [horizon] [lr x] [window]          does the second's gradient point the right way\n");
     printf("octagon view [seed] [eq]                                  the fluid simulator in a window\n");
     printf("octagon flow [steps] [eq]                                 both As learn the fluid; how well they predict\n");
@@ -149,9 +149,9 @@ func main(int argc, c_string* argv) -> int
     {
         jumps(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
-    else if (strcmp(command, "oliveira") == 0)
+    else if (strcmp(command, "leaps") == 0)
     {
-        oliveira(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+        leap_bench(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "gradcheck") == 0)
     {

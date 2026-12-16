@@ -611,14 +611,14 @@ func jumps(int seeds, int generations, int horizon, c_string task)
     }
 }
 
-// Oliveira (eight chances, body leaps, fight night) against random search,
-// with Stun Gun (eight chances, back spins that draw new game plans) beside them.
-func oliveira(int seeds, int generations, int horizon, c_string task)
+// The Shapeshifter (eight chances, body leaps, fight night) against random search,
+// with Back Spin (eight chances, back spins that draw new game plans) beside them.
+func leap_bench(int seeds, int generations, int horizon, c_string task)
 {
     Arm arms[3] = {
         Arm { .name = "random search", .mode = Mode::Discard, .random = 1 },
-        Arm { .name = "Oliveira", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3 },
-        Arm { .name = "Stun Gun", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3 },
+        Arm { .name = "The Shapeshifter", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3 },
+        Arm { .name = "Back Spin", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3 },
     };
 
     bench_arms(arms, 3, 1, seeds, generations, horizon, task);
