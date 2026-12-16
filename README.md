@@ -16,6 +16,11 @@ with image training in a first short run (5 searches). Across independent
 searches, and on a second equation (KdV), it keeps finding the same kind of
 activation function.
 
+The honest catch: plain random search over the same knobs, with the same
+budget, does as well (about 6.7× below tuned Adam), and so far no way of
+running the gym beats it. What holds up is the shape the searches find, not
+the gym's way of finding it ([against random search](#against-random-search)).
+
 Everything is written in [elc](https://github.com/elainable/elc), a C-like
 language that compiles to C99: the fluid simulator, the networks and their
 hand-derived backprop, the search, and the windows below.
@@ -37,6 +42,9 @@ hand-derived backprop, the search, and the windows below.
 | KO vs decision | any win takes the title; a KO (a big margin) makes the next challenger's step 1.5× bolder, a loss calms it back down |
 | image training | before the fight, five counters to the coach's advice (all of it, all of it harder, only the game plan, only the activation, only the optimizer) are fought in the fighter's head, in half-length fights against tonight's partners |
 | trusting your head | the best imagined counter fights for real beside the coach's plain challenger, never instead of it, so imagining wrong costs nothing; what imagined fights turned out to mean in real ones is learned as the search goes |
+| chances and fight night | a camp tries several challengers on the sparring partners; its best then fights the champion for the title on partners neither has met, so a lucky camp does not take it |
+| Oliveira | some of the camp's tries keep the skills and draw a whole new body (A's activation) |
+| Stun Gun (a back-spin blow) | some of the camp's tries keep everything and swing to a whole new game plan; a KO makes it bolder by how big the KO was |
 
 The network A is the "student": a tiny net (385 weights) that sees a cell of
 the fluid and its 2 neighbors on each side and predicts how the cell changes in
@@ -105,6 +113,37 @@ On KdV boldness makes no difference (11 of 20). The champions again beat Adam
 re-tuned for their own activation (-0.033 ± 0.006), and they find the same
 kind of activation as on Burgers: `l` ≥ 0.8 in all 20 searches.
 
+### Against random search
+
+**5 searches each, 40 generations, the same knobs and the same number of
+fights** (`octagon random`, `scout`, `talent`, `oliveira`). Random search
+draws a whole recipe (game plan and activation) at random every time and
+keeps the best.
+
+| | unseen score | vs tuned Adam |
+|---|---|---|
+| Adam, lr tuned | -3.807 | |
+| bold gym | -4.314 ± 0.058 | -0.508 |
+| talent: random bodies, skills trained in the gym | -4.533 ± 0.031 | -0.726 |
+| Oliveira: body leaps | -4.487 ± 0.041 | -0.681 |
+| Stun Gun: game-plan leaps | -4.590 ± 0.025 | -0.783 |
+| **random search** | **-4.635 ± 0.016** | **-0.828 (≈ 6.7× lower error)** |
+| scout half with random search, train the best in the gym | -4.663 ± 0.022 | -0.857 |
+
+- Random search beats the bold gym (-0.321 ± 0.055) and Oliveira
+  (-0.148 ± 0.040). Stun Gun and scout + gym are the same as it, within
+  2 standard errors.
+- The knobs carry most of the gain: the game plan and the activation. They
+  are few, and with few knobs drawing at random is hard to beat. Every
+  champion still beats Adam re-tuned for its own activation (Stun Gun by
+  -0.242 ± 0.061), so the game plan matters, not only the activation.
+- Random search lands on the same shape as the gym: an activation with
+  most of its straight part taken out, and a learning rate that starts high
+  and ends low. That shape is the finding.
+- Recording every leap (`octagon jumps`) showed why Oliveira stalls: most
+  big leaps were game-plan changes, which its body leaps never make. Stun
+  Gun's back spins go after exactly those, and close most of the gap.
+
 ### What did not work
 
 The first idea was a ladder: a beaten champion is not thrown away but
@@ -127,7 +166,10 @@ solid but slowed down big changes of style; overall the same.
 Rankings (contenders under the champion, a league among the top, monsters
 skipping the line), scoring fights round by round with stoppages, and
 composure (a step that shortens when the loss suddenly jumps) did not make
-the champion any stronger, and were taken out. So was the first image
+the champion any stronger, and were taken out. So were a zombie's walk
+forward (a loss only halves the boldness) together with pushing on the way
+the last win went: in a run cut short, they did worse than Stun Gun in 3 of
+4 searches. So was the first image
 training: short imagined fights only see who starts fast, and letting the
 imagined pick replace the plain challenger made a wrong guess costly.
 
@@ -146,10 +188,14 @@ build/octagon
 ## Commands
 
 ```
-build/octagon watch [full|ladder] [generations] [horizon] [eq]   a bench drawn as it runs, round after round
+build/octagon watch [full|ladder|scout|ko|legends] [generations] [horizon] [eq]
+                                                                 a bench drawn as it runs, round after round
 build/octagon bold [seeds] [generations] [horizon] [eq]          the headline result
 build/octagon calibrate [seeds] [generations] [horizon] [eq]     image training against the bold gym (about 2 minutes)
 build/octagon baseline [seeds] [generations] [horizon] [eq]      against Adam re-tuned for the found activation
+build/octagon random [seeds] [generations] [horizon] [eq]        the bold gym against random search
+build/octagon oliveira [seeds] [generations] [horizon] [eq]      Oliveira and Stun Gun against random search
+build/octagon jumps [seeds] [generations] [horizon] [eq]         every leap a champion makes, and what changed
 build/octagon full [seeds] [generations] [horizon] [eq]          old way vs everything, and the ladders
 build/octagon flow [steps] [eq]                                   train the predictors once and save them
 build/octagon race [seed] [eq]                                    the simulator and every predictor, side by side
@@ -157,14 +203,14 @@ build/octagon view [seed] [eq]                                    the fluid simu
 ```
 
 `eq` is `burgers` (the default) or `kdv`. `build/octagon` with no command
-lists the rest (the ladder, coach, partner and judging benches, and a spring
-PINN where it all started).
+lists the rest (the ladder, coach, partner, judging, scouting and KO benches,
+and a spring PINN where it all started).
 
 ## Files
 
 | | |
 |---|---|
-| `src/octagon_search.elc` | the gym: champion, challenger, coaches, ladders, sparring, KO and decision, image training |
+| `src/octagon_search.elc` | the gym: champion, challenger, coaches, ladders, sparring, KO and decision, image training, chances and leaps, random search |
 | `src/octagon_opt.elc` | a fighter: the optimizer, its game plan and A's activation |
 | `src/octagon_trial.elc` | scoring a fighter by training A with it |
 | `src/octagon_bench.elc` | every bench and its statistics |
@@ -176,7 +222,10 @@ PINN where it all started).
 
 Two small 1D problems, a tiny network and short training runs. Whether the
 found activation and plan help on larger grids, in 2D or 3D, or over longer
-training is not tested yet. The image training numbers come from 5 searches.
+training is not tested yet. The image training and random search numbers come
+from 5 searches. With more knobs (a freer activation, more of the optimizer)
+random search should get weaker and a coach that knows which way to go
+stronger; that is not tested yet either.
 
 ## How it was made
 
@@ -184,7 +233,8 @@ Made by yaeju and Claude (Anthropic) together.
 
 The ideas and every rule of the gym (champions, the ladder, seconds,
 sparring, hard partners, KO and decision, image training that only ever adds
-a chance and is about counters) are yaeju's, mostly worked out by
+a chance and is about counters, chances to grow, Oliveira's and Stun Gun's
+leaps) are yaeju's, mostly worked out by
 thinking about how UFC fighters train. Claude wrote most of the code and
 worked out how to turn each rule into something that runs: the Burgers and
 KdV simulators, the networks' hand-derived backprop, the ES coach and the second's

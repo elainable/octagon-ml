@@ -109,8 +109,21 @@ struct Search
     int     judged;     // with fresh partners: a win by decision needs a rematch, a KO does not
     double  ko_margin;  // a win by more than this (log10 score) is a KO
     int     bold;       // every win takes the title; a KO makes the next steps bolder
+    double  ko_boost;   // how much bolder a KO makes the next step
+    double  ko_scale;   // when set: a KO makes the step 1 + margin / ko_scale times bolder, not ko_boost
+    int     steady;     // no title fights: every step of training is taken, won or lost; the strongest
+                        // moment, on the trial's fixed inits, is what is kept
+    int     taboo;      // with steady: a step that loses is not taken, and the coach orders its way away
+    int     chances;    // challengers per generation: the coach's step at a few sizes and a few twists
+    int     leaps;      // of those, how many swap in a whole new body (gain, leak) drawn at random
+    int     spins;      // and how many are back spins: a whole new game plan (and now and then a new body)
+    int     jumps;      // print every generation where the champion leaps, and what changed
+    double  boldest;    // and how bold it can get
     int     rehearse;   // try challengers out in imagined fights first; the best one fights for real
     int     calibrate;  // with rehearse: learn from real fights what imagined ones are worth
+    Opt*    start;      // the first champion, when not Adam (a scouted recipe); the coach is still Adam
+    int     bodies;     // scouting draws only bodies (activations), with plain Adam's skills
+    int     wide;       // bodies may have a second bend (Act.mix, Act.gain2)
     SearchLog* log;     // every generation goes here too, when set
 }
 
@@ -132,8 +145,20 @@ func Search::new(Trial* trial, double meta_lr, long seed) -> Search
         .judged = 0,
         .ko_margin = 0.01,
         .bold = 0,
+        .ko_boost = 1.5,
+        .ko_scale = 0,
+        .steady = 0,
+        .taboo = 0,
+        .chances = 1,
+        .leaps = 0,
+        .spins = 0,
+        .jumps = 0,
+        .boldest = 8,
         .rehearse = 0,
         .calibrate = 0,
+        .start = 0,
+        .bodies = 0,
+        .wide = 0,
         .log = 0,
     };
 }
@@ -164,7 +189,7 @@ static func Search::hold_grad(Search* self, Opt* g)
 
     if (!self.coaches)
     {
-        g.act = Act { .gain = 0, .leak = 0 };
+        g.act = Act { .gain = 0, .leak = 0, .mix = 0, .gain2 = 0 };
     }
 }
 
@@ -204,7 +229,7 @@ static func es_gradient(Search* self, Rng* rng, Opt* at, Opt* grad)
 
         if (!self.coaches)
         {
-            noise[p].act = Act { .gain = 0, .leak = 0 };
+            noise[p].act = Act { .gain = 0, .leak = 0, .mix = 0, .gain2 = 0 };
         }
     }
 
@@ -326,8 +351,6 @@ static func Search::partners(Search* self, int gen) -> long
 }
 
 #define HARD_POOL 8
-#define BOLDER 1.5
-#define BOLDEST 8
 
 // The champion's step to the challenger, made `times` as long.
 static func Search::stretch(Opt* champion, Opt* challenger, double times)
@@ -593,6 +616,213 @@ static func Search::rehearse(Search* self, Opt* champion, Opt* challenger, Imagi
     return best;
 }
 
+#define TABOOS 8
+
+// Ways that went down before, as unit vectors over an Opt's weights; the
+// last TABOOS are kept.
+struct Taboos
+{
+    double  way[TABOOS][OPT_WEIGHTS];
+    int     count;
+    int     next;
+}
+
+// The coach's orders come with a "don't": whatever part of the gradient
+// would send the fighter down a way that went down before is taken out
+// before the coach steps, so the coach's own memory learns it too.
+static func Taboos::advise(Taboos* self, Opt* grad)
+{
+    Slice<double> g = Opt::flat(grad);
+
+    for (int t = 0; t < self.count; t++)
+    {
+        double along = 0;
+
+        for (int j = 0; j < OPT_WEIGHTS; j++)
+        {
+            along += g[j] * self.way[t][j];
+        }
+
+        // a step goes against the gradient, so along < 0 heads down that way
+        if (along < 0)
+        {
+            for (int j = 0; j < OPT_WEIGHTS; j++)
+            {
+                g[j] -= along * self.way[t][j];
+            }
+        }
+    }
+}
+
+// Remembers the way from champion to challenger as one never to go again.
+static func Taboos::forbid(Taboos* self, Opt* champion, Opt* challenger)
+{
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+    double          size = 0;
+
+    for (int j = 0; j < OPT_WEIGHTS; j++)
+    {
+        size += (to[j] - from[j]) * (to[j] - from[j]);
+    }
+
+    if (size == 0)
+    {
+        return;
+    }
+
+    size = sqrt(size);
+
+    for (int j = 0; j < OPT_WEIGHTS; j++)
+    {
+        self.way[self.next][j] = (to[j] - from[j]) / size;
+    }
+
+    self.next = (self.next + 1) % TABOOS;
+    self.count = self.count < TABOOS ? self.count + 1 : TABOOS;
+}
+
+#define MAX_CHANCES 32
+#define FIGHT_NIGHT_SEEDS 7000
+
+// Fight night: the champion and the best of the camp meet partners neither
+// sparred with, so a challenger who only suited the camp's partners loses
+// there. Gives the champion's score in champ and the challenger's.
+static func Search::fight_night(Search* self, Opt* champion, Opt* challenger, int gen, double* champ) -> double
+{
+    Trial   ring = *self.trial;
+    Opt     pair[2];
+    double  scores[2];
+
+    ring.seed_list = 0;
+    ring.first_seed = PARTNER_SEEDS + self.seed * 10000 + FIGHT_NIGHT_SEEDS + gen * ring.seeds;
+    pair[0] = *champion;
+    pair[1] = *challenger;
+    Trial::score_all(&ring, pair, scores, 2);
+    *champ = scores[0];
+
+    return scores[1];
+}
+#define TWIST 0.05
+
+// A back spin, the fighter's own call, aimed at what the coach moves too
+// slowly to find: 0 and 1 draw a whole new game plan (start and end lr from
+// the range random search draws from), 2 a new game plan and a new body.
+static func Search::back_spin(Rng* rng, Opt* stepped, int which, Opt* out)
+{
+    *out = *stepped;
+    out.log_lr = log(0.25) + Rng::unit(rng) * (log(4) - log(0.25));
+    out.log_lr_end = log(0.25) + Rng::unit(rng) * (log(4) - log(0.25));
+
+    if (which == 2)
+    {
+        out.act.gain = 0.5 + 3 * Rng::unit(rng);
+        out.act.leak = -2.5 + 3 * Rng::unit(rng);
+    }
+}
+
+// More chances to grow: the coach's step taken x1, x2, x0.5, and then with
+// small random twists, `chances` of them in all, all fought on this
+// generation's partners. The best goes into challenger; gives its score.
+static func Search::chances(Search* self, Rng* rng, Opt* champion, Opt* challenger, int* picked) -> double
+{
+    double          sizes[3] = { 1, 2, 0.5 };
+    Opt             tries[MAX_CHANCES];
+    double          scores[MAX_CHANCES];
+    int             n = self.chances < MAX_CHANCES ? self.chances : MAX_CHANCES;
+    Slice<double>   from = Opt::flat(champion);
+    Slice<double>   to = Opt::flat(challenger);
+
+    for (int k = 0; k < n; k++)
+    {
+        Slice<double>   w = Opt::flat(&tries[k]);
+        double          size = k < 3 ? sizes[k] : 1;
+
+        for (int j = 0; j < w.len; j++)
+        {
+            w[j] = from[j] + size * (to[j] - from[j]) + (k < 3 ? 0 : TWIST * Rng::normal(rng));
+        }
+
+        // a body leap: the same skills, a whole new body from the wide range random search draws from
+        if (k >= n - self.leaps)
+        {
+            tries[k] = *challenger;
+            tries[k].act.gain = 0.5 + 3 * Rng::unit(rng);
+            tries[k].act.leak = -2.5 + 3 * Rng::unit(rng);
+        }
+        else if (k >= n - self.leaps - self.spins)
+        {
+            Search::back_spin(rng, challenger, (k - (n - self.leaps - self.spins)) % 3, &tries[k]);
+        }
+
+        Search::hold(self, &tries[k], champion);
+    }
+
+    Trial::score_all(self.trial, tries, scores, n);
+
+    int best = 0;
+
+    for (int k = 1; k < n; k++)
+    {
+        if (scores[k] < scores[best])
+        {
+            best = k;
+        }
+    }
+
+    *challenger = tries[best];
+    *picked = best;
+
+    return scores[best];
+}
+
+#define JUMP 0.05
+
+static func chance_name(Search* self, int picked) -> c_string
+{
+    if (picked >= self.chances - self.leaps)
+    {
+        return "body leap";
+    }
+
+    if (picked >= self.chances - self.leaps - self.spins)
+    {
+        c_string spins[3] = { "spin: plan", "spin: plan", "spin: both" };
+
+        return spins[(picked - (self.chances - self.leaps - self.spins)) % 3];
+    }
+
+    switch (picked)
+    {
+        case -1:
+            return "coach";
+        case 0:
+            return "coach x1";
+        case 1:
+            return "coach x2";
+        case 2:
+            return "coach x0.5";
+        default:
+            return "twist";
+    }
+}
+
+// One leap, and what the champion changed to make it.
+static func print_jump(Search* self, int gen, Opt* before, Opt* after, double was, double now, int picked, double stepped_by)
+{
+    double moved = 0;
+
+    for (int k = 0; k < F_HIDDEN; k++)
+    {
+        moved += fabs(after.w2[k] - before.w2[k]) + fabs(after.w1[k][0] - before.w1[k][0]) + fabs(after.w1[k][1] - before.w1[k][1]);
+    }
+
+    printf("jump seed %ld gen %2d  %.3f -> %.3f (%+.3f)  by %-10s bold x%-6.1f lr %.2f->%.2f to %.2f->%.2f  gain %.2f->%.2f  leak %.2f->%.2f  mix %.2f->%.2f  gain2 %.2f->%.2f  correction %.3f\n",
+        self.seed, gen, was, now, now - was, chance_name(self, picked), stepped_by,
+        exp(before.log_lr), exp(before.log_lr_end), exp(after.log_lr), exp(after.log_lr_end),
+        before.act.gain, after.act.gain, before.act.leak, after.act.leak, before.act.mix, after.act.mix, before.act.gain2, after.act.gain2, moved);
+}
+
 // Leaves the last champion in champion and gives its score, always on the
 // trial's own fixed inits.
 // rungs[0] is Adam; rungs[rung] is the trainer now. Only LadderDown and
@@ -605,6 +835,13 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
     *champion = Opt::adam(&rng);
 
+    Opt adam = *champion;
+
+    if (self.start)
+    {
+        *champion = *self.start;
+    }
+
     Opt*        rungs = Mem::alloc::<Opt>(MAX_RUNGS);
     int         rung = 0;
     Opt         challenger;
@@ -616,6 +853,11 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
     Trial       sparring = *fixed;
     long        picked[HARD_POOL];
     double      boldness = 1;
+    Opt         strongest = *champion;
+    double      strongest_score = 1000;
+    Taboos*     taboos = Mem::box(Taboos {});
+    double      was = self.jumps ? Trial::score(fixed, champion) : 0;
+
     Imagination* mind = Mem::box(Imagination {});
     double      halves[2 * (REHEARSALS + 1)];
 
@@ -624,6 +866,7 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
     defer Mem::free(rungs);
     defer Mem::free(mind);
+    defer Mem::free(taboos);
     defer Moments::free(&st);
     defer Moments::free(&act_st);
 
@@ -637,7 +880,7 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         self.trial = &sparring;
     }
 
-    rungs[0] = *champion;
+    rungs[0] = adam;
 
     if (!self.quiet)
     {
@@ -646,6 +889,8 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
     for (int gen = 1; gen <= generations; gen++)
     {
+        Opt before = *champion;
+        int chance = -1;
         if (self.fresh && self.hard)
         {
             sparring.seed_list = 0;
@@ -669,6 +914,12 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         }
 
         Search::hold_grad(self, &grad);
+
+        if (self.taboo)
+        {
+            Taboos::advise(taboos, &grad);
+        }
+
         challenger = *champion;
         Opt::step(&rungs[rung], &st, Opt::flat(&challenger), Opt::flat(&grad), self.meta_lr);
 
@@ -684,6 +935,8 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         {
             Search::stretch(champion, &challenger, boldness);
         }
+
+        double stepped_by = self.bold ? boldness : 1;
 
         Search::hold(self, &challenger, champion);
 
@@ -721,6 +974,13 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         {
             score = Search::spar(self, champion, &challenger);
         }
+        else if (self.chances > 1)
+        {
+            // the camp picks its best on the sparring partners; the title is
+            // fought on fight night, against partners new to both
+            Search::chances(self, &rng, champion, &challenger, &chance);
+            score = Search::fight_night(self, champion, &challenger, gen, &best);
+        }
         else if (k > 1)
         {
             score = Search::spread(self, champion, &challenger, k, &challenger);
@@ -744,7 +1004,9 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
         Bout bout = score < best ? Bout::KO : Bout::Lost;
 
-        if (bout == Bout::KO && best - score <= self.ko_margin)
+        double margin = best - score;
+
+        if (bout == Bout::KO && margin <= self.ko_margin)
         {
             bout = Bout::Decision;
 
@@ -758,10 +1020,43 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
 
         if (self.bold)
         {
-            boldness = bout == Bout::KO ? fmin(boldness * BOLDER, BOLDEST) : won ? boldness : 1;
+            // the bigger the KO, the bolder, when KOs are scaled
+            if (bout == Bout::KO)
+            {
+                boldness = fmin(boldness * (self.ko_scale > 0 ? 1 + margin / self.ko_scale : self.ko_boost), self.boldest);
+            }
+            else if (!won)
+            {
+                boldness = 1;
+            }
         }
 
-        if (won)
+        if (self.steady && self.taboo && !won)
+        {
+            // it went down: not this step, and never this way again
+            Taboos::forbid(taboos, champion, &challenger);
+        }
+        else if (self.steady)
+        {
+            // a lost day's training is still taken, but only at its plain size
+            if (!won && stepped_by != 1)
+            {
+                Search::stretch(champion, &challenger, 1 / stepped_by);
+            }
+
+            *champion = challenger;
+            best = score;
+            wins += won;
+
+            double now = Trial::score(fixed, champion);
+
+            if (now < strongest_score)
+            {
+                strongest = *champion;
+                strongest_score = now;
+            }
+        }
+        else if (won)
         {
             if ((mode == Mode::LadderDown || mode == Mode::LadderGrow) && rung + 1 < MAX_RUNGS)
             {
@@ -776,6 +1071,18 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
         else if ((mode == Mode::LadderDown || mode == Mode::LadderGrow) && rung > 0)
         {
             rung--;
+        }
+
+        if (self.jumps)
+        {
+            double now = Trial::score(fixed, champion);
+
+            if (was - now > JUMP)
+            {
+                print_jump(self, gen, &before, champion, was, now, chance, stepped_by);
+            }
+
+            was = now;
         }
 
         if (self.log)
@@ -793,6 +1100,11 @@ func Search::run(Search* self, Mode mode, int generations, Opt* champion) -> dou
     if (!self.quiet)
     {
         printf("[%s] %d wins, lr x%.2f\n", name, wins, exp(champion.log_lr));
+    }
+
+    if (self.steady && strongest_score < 1000)
+    {
+        *champion = strongest;
     }
 
     if (self.fresh)
@@ -841,4 +1153,119 @@ func gradcheck(Trial* trial, int window)
     }
 
     printf("cosine %.3f\n", dot / sqrt(na * nb));
+}
+
+#define RANDOM_BATCH 16
+// A-training runs (of trial.seeds each) the bold gym with fresh hard
+// partners spends per generation: picking partners, the champion again,
+// the ES pairs and the challenger
+#define GYM_RUNS_PER_GEN (HARD_POOL / 2 + 1 + 16 + 1)
+
+// One recipe drawn at random over the knobs the gym tunes, wide enough to
+// hold everything the gym has found.
+static func random_recipe(Rng* rng) -> Opt
+{
+    Opt self = Opt::adam(rng);
+
+    for (int k = 0; k < F_HIDDEN; k++)
+    {
+        self.w2[k] = Rng::spread(rng, 0.5);
+    }
+
+    self.log_lr = log(0.25) + Rng::unit(rng) * (log(4) - log(0.25));
+    self.log_lr_end = log(0.25) + Rng::unit(rng) * (log(4) - log(0.25));
+    self.act.gain = 0.5 + 3 * Rng::unit(rng);
+    self.act.leak = -2.5 + 3 * Rng::unit(rng);
+
+    return self;
+}
+
+#define MAX_SCOUTED 8
+
+// Scouting: as many recipes as the gym trains A for in `generations`,
+// drawn at random, Adam among them. The best `count` on the trial's own
+// inits go into tops, best first. Gives the best score. With a log, the
+// best so far is written down once per generation's worth of recipes.
+func Search::scout(Search* self, int generations, Opt* tops, int count) -> double
+{
+    Rng     rng = Rng::new(self.seed);
+    Opt     batch[RANDOM_BATCH];
+    double  scores[RANDOM_BATCH];
+    double  top_scores[MAX_SCOUTED];
+    int     kept = 1;
+    int     drawn = 1;
+
+    tops[0] = Opt::adam(&rng);
+    top_scores[0] = Trial::score(self.trial, &tops[0]);
+
+    for (int gen = 1; gen <= generations; gen++)
+    {
+        int     until = GYM_RUNS_PER_GEN * gen;
+        double  before = top_scores[0];
+
+        while (drawn < until)
+        {
+            int n = until - drawn < RANDOM_BATCH ? until - drawn : RANDOM_BATCH;
+
+            for (int i = 0; i < n; i++)
+            {
+                batch[i] = self.bodies ? random_body(&rng, self.wide) : random_recipe(&rng);
+            }
+
+            Trial::score_all(self.trial, batch, scores, n);
+
+            // keep the best `count`, in order
+            for (int i = 0; i < n; i++)
+            {
+                if (kept < count || scores[i] < top_scores[kept - 1])
+                {
+                    int at = kept < count ? kept++ : kept - 1;
+
+                    while (at > 0 && scores[i] < top_scores[at - 1])
+                    {
+                        tops[at] = tops[at - 1];
+                        top_scores[at] = top_scores[at - 1];
+                        at--;
+                    }
+
+                    tops[at] = batch[i];
+                    top_scores[at] = scores[i];
+                }
+            }
+
+            drawn += n;
+        }
+
+        if (self.log)
+        {
+            SearchLog::add(self.log, top_scores[0], top_scores[0] < before ? Bout::Decision : Bout::Lost, 0);
+        }
+    }
+
+    return top_scores[0];
+}
+
+// Talent: a body drawn at random (A's activation), with plain Adam's
+// skills, so the body alone is what gets judged. A wide body may also bend
+// a second time.
+static func random_body(Rng* rng, int wide) -> Opt
+{
+    Opt self = Opt::adam(rng);
+
+    self.act.gain = 0.5 + 3 * Rng::unit(rng);
+    self.act.leak = -2.5 + 3 * Rng::unit(rng);
+
+    if (wide)
+    {
+        self.act.mix = -1.5 + 3 * Rng::unit(rng);
+        self.act.gain2 = 0.2 + 5.8 * Rng::unit(rng);
+    }
+
+    return self;
+}
+
+// The baseline the gym has to beat: scouting alone, keeping the best one.
+func Search::random(Search* self, int generations, Opt* best) -> double
+{
+    return Search::scout(self, generations, best, 1);
 }

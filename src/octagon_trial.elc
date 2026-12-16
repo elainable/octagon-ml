@@ -252,6 +252,8 @@ func Trial::gradient(Trial* self, Opt* opt, int window, Opt* out) -> double
             // act changes the loss directly, not through the updates
             out.act.gain += share * dact.gain;
             out.act.leak += share * dact.leak;
+            out.act.mix += share * dact.mix;
+            out.act.gain2 += share * dact.gain2;
 
             Opt::step_tracked(opt, &st, LocalNet::flat(&net), g, self.lr, moved);
         }

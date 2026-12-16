@@ -32,17 +32,20 @@ struct LocalNet
     double  b3;
 }
 
-// A's activation, act(z) = tanh(gain·z) + leak·z: an activation coach tunes
-// it. Act::plain() is tanh.
+// A's activation, its body: act(z) = tanh(gain·z) + mix·tanh(gain2·z) + leak·z.
+// The second bend lets the middle and the outside take different shapes;
+// with mix 0 it is the one-bend body. Act::plain() is tanh.
 struct Act
 {
     double  gain;
     double  leak;
+    double  mix;
+    double  gain2;
 }
 
 func Act::plain() -> Act
 {
-    return Act { .gain = 1, .leak = 0 };
+    return Act { .gain = 1, .leak = 0, .mix = 0, .gain2 = 1 };
 }
 
 // What forward keeps for backward, unit by unit with the cells side by side:
@@ -52,9 +55,11 @@ struct LocalTrace
     double  in[LOCAL_IN][CELLS];
     double  z1[LOCAL_HIDDEN][CELLS];
     double  t1[LOCAL_HIDDEN][CELLS];   // tanh(gain·z), kept for the slope
+    double  s1[LOCAL_HIDDEN][CELLS];   // tanh(gain2·z), the second bend
     double  h1[LOCAL_HIDDEN][CELLS];
     double  z2[LOCAL_HIDDEN][CELLS];
     double  t2[LOCAL_HIDDEN][CELLS];
+    double  s2[LOCAL_HIDDEN][CELLS];
     double  h2[LOCAL_HIDDEN][CELLS];
 }
 
@@ -79,6 +84,27 @@ func LocalNet::init(LocalNet* self, Rng* rng)
             self.w2[i][j] = Rng::spread(rng, sqrt(6.0 / (2 * LOCAL_HIDDEN)));
         }
     }
+}
+
+// tanh(gain2·z) for a whole layer; zero, and not worked out, without a second bend
+static func second_bend(Act act, double* z, double* out)
+{
+    double  in[LOCAL_HIDDEN * CELLS];
+    int     n = LOCAL_HIDDEN * CELLS;
+
+    if (act.mix == 0)
+    {
+        memset(out, 0, sizeof(double) * n);
+
+        return;
+    }
+
+    for (int k = 0; k < n; k++)
+    {
+        in[k] = act.gain2 * z[k];
+    }
+
+    tanh_all(in, out, n);
 }
 
 func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, LocalTrace* tr)
@@ -117,12 +143,13 @@ func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, Local
     }
 
     tanh_all(&gz[0][0], &tr.t1[0][0], LOCAL_HIDDEN * CELLS);
+    second_bend(act, &tr.z1[0][0], &tr.s1[0][0]);
 
     for (int i = 0; i < LOCAL_HIDDEN; i++)
     {
         for (int c = 0; c < CELLS; c++)
         {
-            tr.h1[i][c] = tr.t1[i][c] + act.leak * tr.z1[i][c];
+            tr.h1[i][c] = tr.t1[i][c] + act.mix * tr.s1[i][c] + act.leak * tr.z1[i][c];
         }
     }
 
@@ -150,6 +177,7 @@ func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, Local
     }
 
     tanh_all(&gz[0][0], &tr.t2[0][0], LOCAL_HIDDEN * CELLS);
+    second_bend(act, &tr.z2[0][0], &tr.s2[0][0]);
 
     double change[CELLS];
 
@@ -162,7 +190,7 @@ func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, Local
     {
         for (int c = 0; c < CELLS; c++)
         {
-            tr.h2[i][c] = tr.t2[i][c] + act.leak * tr.z2[i][c];
+            tr.h2[i][c] = tr.t2[i][c] + act.mix * tr.s2[i][c] + act.leak * tr.z2[i][c];
             change[c] += self.w3[i] * tr.h2[i][c];
         }
     }
@@ -173,10 +201,10 @@ func LocalNet::forward(LocalNet* self, Act act, double* now, double* next, Local
     }
 }
 
-// act'(z), from the kept tanh(gain·z)
-static func slope(Act act, double t) -> double
+// act'(z), from the kept tanh(gain·z) and tanh(gain2·z)
+static func slope(Act act, double t, double s) -> double
 {
-    return act.gain * (1 - t * t) + act.leak;
+    return act.gain * (1 - t * t) + act.mix * act.gain2 * (1 - s * s) + act.leak;
 }
 
 // sum over the cells of a[c] · b[c]
@@ -211,7 +239,7 @@ func LocalNet::backward(LocalNet* self, Act act, LocalTrace* tr, double* dnext, 
         for (int c = 0; c < CELLS; c++)
         {
             dh[c] = dnext[c] * self.w3[i];
-            dz2[i][c] = dh[c] * slope(act, tr.t2[i][c]);
+            dz2[i][c] = dh[c] * slope(act, tr.t2[i][c], tr.s2[i][c]);
         }
 
         grad.w3[i] += over_cells(dnext, tr.h2[i]);
@@ -227,6 +255,8 @@ func LocalNet::backward(LocalNet* self, Act act, LocalTrace* tr, double* dnext, 
             {
                 dact.gain += dh[c] * tr.z2[i][c] * (1 - tr.t2[i][c] * tr.t2[i][c]);
                 dact.leak += dh[c] * tr.z2[i][c];
+                dact.mix += dh[c] * tr.s2[i][c];
+                dact.gain2 += dh[c] * act.mix * tr.z2[i][c] * (1 - tr.s2[i][c] * tr.s2[i][c]);
             }
         }
     }
@@ -250,7 +280,7 @@ func LocalNet::backward(LocalNet* self, Act act, LocalTrace* tr, double* dnext, 
     {
         for (int c = 0; c < CELLS; c++)
         {
-            dz1[c] = dh1[j][c] * slope(act, tr.t1[j][c]);
+            dz1[c] = dh1[j][c] * slope(act, tr.t1[j][c], tr.s1[j][c]);
         }
 
         if (dact)
@@ -259,6 +289,8 @@ func LocalNet::backward(LocalNet* self, Act act, LocalTrace* tr, double* dnext, 
             {
                 dact.gain += dh1[j][c] * tr.z1[j][c] * (1 - tr.t1[j][c] * tr.t1[j][c]);
                 dact.leak += dh1[j][c] * tr.z1[j][c];
+                dact.mix += dh1[j][c] * tr.s1[j][c];
+                dact.gain2 += dh1[j][c] * act.mix * tr.z1[j][c] * (1 - tr.s1[j][c] * tr.s1[j][c]);
             }
         }
 
@@ -287,7 +319,7 @@ func LocalNet::loss(LocalNet* self, Act act, FlowSet* set, Rng* rng, int batch, 
 
     if (dact)
     {
-        *dact = Act { .gain = 0, .leak = 0 };
+        *dact = Act { .gain = 0, .leak = 0, .mix = 0, .gain2 = 0 };
     }
 
     for (int b = 0; b < batch; b++)

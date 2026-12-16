@@ -20,6 +20,20 @@ struct WatchArm
     int         bold;
     int         rehearse;
     int         calibrate;
+    int         random;     // random search instead of a gym
+    int         scout;      // random search for half, then the gym trains the best
+    int         talent;     // the best body for half, then the gym trains its skills
+    int         wide_body;  // bodies may bend twice
+    double      ko_boost;   // a KO's boldness; 0 keeps the default
+    double      boldest;
+    double      ko_margin;  // 0 keeps the default
+    double      ko_scale;   // KOs scaled by their size (see Search.ko_scale)
+    int         steady;     // no title fights, keep training
+    int         taboo;      // a way that went down is never gone again
+    int         chances;    // challengers per generation; 0 keeps one
+    int         pairs;      // ES pairs; 0 keeps the default
+    int         leaps;      // body leaps among the chances
+    int         spins;      // back spins among the chances (see Search.spins)
     int         wide;       // drawn wide underneath, for an arm others often run on top of
     Trial*      trial;
     int         generations;
@@ -46,7 +60,52 @@ static func watch_arm(void* arg) -> void*
     search.bold = arm.bold;
     search.rehearse = arm.rehearse;
     search.calibrate = arm.calibrate;
-    Search::run(&search, arm.mode, arm.generations, &arm.champion);
+    search.wide = arm.wide_body;
+
+    if (arm.ko_boost > 0)
+    {
+        search.ko_boost = arm.ko_boost;
+        search.boldest = arm.boldest;
+    }
+
+    if (arm.ko_margin > 0)
+    {
+        search.ko_margin = arm.ko_margin;
+    }
+
+    search.ko_scale = arm.ko_scale;
+    search.steady = arm.steady;
+    search.taboo = arm.taboo;
+
+    if (arm.chances > 0)
+    {
+        search.chances = arm.chances;
+    }
+
+    search.leaps = arm.leaps;
+    search.spins = arm.spins;
+
+    if (arm.pairs > 0)
+    {
+        search.pairs = arm.pairs;
+    }
+
+    if (arm.random)
+    {
+        Search::random(&search, arm.generations, &arm.champion);
+    }
+    else if (arm.talent)
+    {
+        talent_and_train(&search, arm.mode, arm.generations, &arm.champion);
+    }
+    else if (arm.scout)
+    {
+        scout_and_train(&search, arm.mode, arm.scout, arm.generations, &arm.champion);
+    }
+    else
+    {
+        Search::run(&search, arm.mode, arm.generations, &arm.champion);
+    }
 
     double unseen = Trial::check(arm.trial, &arm.champion);
 
@@ -310,6 +369,38 @@ static func steps_down(WatchArm* arm) -> int
 // The arms of a set, in arms; gives how many. The first is what the others play against.
 static func watch_set(c_string set, WatchArm* arms) -> int
 {
+    // three fighters, three styles, against random search
+    if (strcmp(set, "legends") == 0)
+    {
+        arms[0] = WatchArm { .name = "random search", .mode = Mode::Discard, .random = 1, .color = rgb(90, 170, 255) };
+        arms[1] = WatchArm { .name = "Korean Zombie", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
+        arms[2] = WatchArm { .name = "Oliveira", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3, .color = rgb(110, 220, 140) };
+        arms[3] = WatchArm { .name = "Stun Gun", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3, .color = rgb(190, 140, 255) };
+
+        return 4;
+    }
+
+    if (strcmp(set, "ko") == 0)
+    {
+        arms[0] = WatchArm { .name = "ES old", .mode = Mode::Discard, .meta_lr = 0.04, .color = rgb(90, 170, 255) };
+        arms[1] = WatchArm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
+        arms[2] = WatchArm { .name = "chances", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .color = rgb(240, 110, 170) };
+        arms[3] = WatchArm { .name = "body leaps", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3, .color = rgb(110, 220, 140) };
+        arms[4] = WatchArm { .name = "random search", .mode = Mode::Discard, .random = 1, .color = rgb(180, 180, 190) };
+
+        return 5;
+    }
+
+    if (strcmp(set, "scout") == 0)
+    {
+        arms[0] = WatchArm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .color = rgb(250, 200, 90) };
+        arms[1] = WatchArm { .name = "random search", .mode = Mode::Discard, .random = 1, .color = rgb(90, 170, 255) };
+        arms[2] = WatchArm { .name = "wide talent+gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .talent = 1, .wide_body = 1, .color = rgb(110, 220, 140) };
+        arms[3] = WatchArm { .name = "talent + gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .talent = 1, .color = rgb(240, 110, 170) };
+
+        return 4;
+    }
+
     if (strcmp(set, "ladder") == 0)
     {
         arms[0] = WatchArm { .name = "discard", .mode = Mode::Discard, .meta_lr = 0.08, .color = rgb(90, 170, 255) };

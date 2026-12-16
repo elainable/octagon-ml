@@ -15,6 +15,20 @@ struct Arm
     int         bold;       // a KO makes the next steps bolder (see Search.bold)
     int         rehearse;   // imagined fights pick the challenger (see Search.rehearse)
     int         calibrate;  // imagination learns from real fights (see Search.calibrate)
+    int         random;     // not a gym: random search over the same knobs with the same budget
+    int         talent;     // half the budget looks for the most talented body; the gym trains its skills
+    int         wide;       // bodies may bend twice (see Search.wide)
+    double      ko_boost;   // a KO's boldness (see Search.ko_boost); 0 keeps the default
+    double      boldest;
+    double      ko_margin;  // 0 keeps the default
+    double      ko_scale;   // KOs scaled by their size (see Search.ko_scale)
+    int         steady;     // no title fights, keep training (see Search.steady)
+    int         taboo;      // a way that went down is never gone again (see Search.taboo)
+    int         chances;    // challengers per generation (see Search.chances); 0 keeps one
+    int         pairs;      // ES pairs; 0 keeps the default
+    int         leaps;      // body leaps among the chances
+    int         spins;      // back spins among the chances (see Search.spins)
+    int         scout;      // half the budget scouts at random; the best `scout` of them all train in the gym on the rest
 }
 
 #define RETUNE_SCALES 8
@@ -45,6 +59,52 @@ static func adam_with(Trial* trial, Act act) -> double
     }
 
     return best_unseen;
+}
+
+// Half the budget scouts; the best `count` scouted all go to the gym and
+// share the rest. The strongest of them after training goes into best.
+static func scout_and_train(Search* search, Mode mode, int count, int generations, Opt* best) -> double
+{
+    Opt     tops[MAX_SCOUTED];
+    int     each = (generations - generations / 2) / count;
+    double  top = 1000;
+
+    Search::scout(search, generations / 2, tops, count);
+
+    for (int i = 0; i < count; i++)
+    {
+        Search  gym = *search;
+        Opt     trained;
+
+        gym.start = &tops[i];
+
+        double score = Search::run(&gym, mode, each > 0 ? each : 1, &trained);
+
+        if (score < top)
+        {
+            top = score;
+            *best = trained;
+        }
+    }
+
+    return top;
+}
+
+// Talent first: half the budget looks for the best body (activation) with
+// plain Adam's skills. Then the gym trains that fighter's skills (game plan,
+// correction) with the other half, its body kept as it was.
+static func talent_and_train(Search* search, Mode mode, int generations, Opt* best) -> double
+{
+    Opt     talent;
+    Search  gym = *search;
+
+    gym.bodies = 1;
+    Search::scout(&gym, generations / 2, &talent, 1);
+    gym.bodies = 0;
+    gym.coaches = 0;
+    gym.start = &talent;
+
+    return Search::run(&gym, mode, generations - generations / 2, best);
 }
 
 // mean, with its standard error in se
@@ -184,10 +244,54 @@ static func bench_arms(Arm* arms, int count, int discards, int seeds, int genera
             search.bold = arms[a].bold;
             search.rehearse = arms[a].rehearse;
             search.calibrate = arms[a].calibrate;
-            seen[a][s] = Search::run(&search, arms[a].mode, generations, &opt);
+            search.wide = arms[a].wide;
+
+            if (arms[a].ko_boost > 0)
+            {
+                search.ko_boost = arms[a].ko_boost;
+                search.boldest = arms[a].boldest;
+            }
+
+            if (arms[a].ko_margin > 0)
+            {
+                search.ko_margin = arms[a].ko_margin;
+            }
+
+            search.ko_scale = arms[a].ko_scale;
+            search.steady = arms[a].steady;
+            search.taboo = arms[a].taboo;
+
+            if (arms[a].chances > 0)
+            {
+                search.chances = arms[a].chances;
+            }
+
+            search.leaps = arms[a].leaps;
+            search.spins = arms[a].spins;
+
+            if (arms[a].pairs > 0)
+            {
+                search.pairs = arms[a].pairs;
+            }
+            if (arms[a].random)
+            {
+                seen[a][s] = Search::random(&search, generations, &opt);
+            }
+            else if (arms[a].talent)
+            {
+                seen[a][s] = talent_and_train(&search, arms[a].mode, generations, &opt);
+            }
+            else if (arms[a].scout)
+            {
+                seen[a][s] = scout_and_train(&search, arms[a].mode, arms[a].scout, generations, &opt);
+            }
+            else
+            {
+                seen[a][s] = Search::run(&search, arms[a].mode, generations, &opt);
+            }
             unseen[a][s] = Trial::check(&trial, &opt);
             act_only[a][s] = arms[a].coaches ? adam_with(&trial, opt.act) : 0;
-            printf("seed %2d  %-15s seen %.3f  unseen %.3f  lr x%.2f -> x%.2f  act gain %.2f leak %.3f", s, arms[a].name, seen[a][s], unseen[a][s], exp(opt.log_lr), exp(opt.log_lr_end), opt.act.gain, opt.act.leak);
+            printf("seed %2d  %-15s seen %.3f  unseen %.3f  lr x%.2f -> x%.2f  act gain %.2f leak %.3f mix %.2f gain2 %.2f", s, arms[a].name, seen[a][s], unseen[a][s], exp(opt.log_lr), exp(opt.log_lr_end), opt.act.gain, opt.act.leak, opt.act.mix, opt.act.gain2);
 
             if (arms[a].coaches)
             {
@@ -388,4 +492,134 @@ func calibrate(int seeds, int generations, int horizon, c_string task)
     };
 
     bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// The bold gym against random search over the same knobs, same budget.
+func random_bench(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
+        Arm { .name = "random search", .mode = Mode::Discard, .random = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// Random search with the whole budget, against scouting with half of it and
+// letting the gym train the best one, or the best four, with the other half.
+func scout(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[3] = {
+        Arm { .name = "random search", .mode = Mode::Discard, .random = 1 },
+        Arm { .name = "scout 1 + gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .scout = 1 },
+        Arm { .name = "scout 4 + gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .scout = 4 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// Random search over everything against finding talent (the body) and then
+// training skills in the gym, same budget.
+func talent(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[3] = {
+        Arm { .name = "random search", .mode = Mode::Discard, .random = 1 },
+        Arm { .name = "talent + gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .talent = 1 },
+        Arm { .name = "wide talent+gym", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .talent = 1, .wide = 1 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// The bold gym, and the same where KOs come easier and pay by their size.
+func knockout(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[2] = {
+        Arm { .name = "ES hard bold", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1 },
+        Arm { .name = "sized KO", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025 },
+    };
+
+    bench_arms(arms, 2, 1, seeds, generations, horizon, task);
+}
+
+// The sized KO gym, and the same without title fights: it just keeps training.
+func steady(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[3] = {
+        Arm { .name = "sized KO", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025 },
+        Arm { .name = "steady", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .steady = 1 },
+        Arm { .name = "taboo", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .steady = 1, .taboo = 1 },
+    };
+
+    bench_arms(arms, 3, 1, seeds, generations, horizon, task);
+}
+
+// The sized KO gym, and the same with more chances to grow every generation:
+// two ES pairs, eight challengers.
+func chances(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[3] = {
+        Arm { .name = "sized KO", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025 },
+        Arm { .name = "chances", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2 },
+        Arm { .name = "body leaps", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3 },
+    };
+
+    bench_arms(arms, 3, 1, seeds, generations, horizon, task);
+}
+
+// The many-chances gym, printing every leap the champion makes and what
+// changed in it.
+func jumps(int seeds, int generations, int horizon, c_string task)
+{
+    Equation    eq = Equation::from(task);
+    FlowSet     train = FlowSet::make(200, 1, eq);
+    FlowSet     test = FlowSet::make(50, 100000, eq);
+    Trial       trial = Trial::flow(horizon, &train, &test);
+    double      adam_seen;
+    double      adam_unseen;
+    Opt         champion;
+
+    defer FlowSet::free(&train);
+    defer FlowSet::free(&test);
+
+    tune_adam(&trial, &adam_seen, &adam_unseen);
+    printf("\n");
+
+    for (int s = 0; s < seeds; s++)
+    {
+        Search search = Search::new(&trial, 0.04, 100 + s);
+
+        search.quiet = 1;
+        search.fresh = 1;
+        search.plan = 1;
+        search.coaches = 1;
+        search.hard = 1;
+        search.bold = 1;
+        search.ko_boost = 1;
+        search.boldest = 1024;
+        search.ko_margin = 0.005;
+        search.ko_scale = 0.0025;
+        search.chances = 8;
+        search.pairs = 2;
+        search.leaps = 3;
+        search.jumps = 1;
+
+        double seen = Search::run(&search, Mode::Discard, generations, &champion);
+
+        printf("seed %d done: seen %.3f  unseen %.3f\n\n", s, seen, Trial::check(&trial, &champion));
+        fflush(stdout);
+    }
+}
+
+// Oliveira (eight chances, body leaps, fight night) against random search,
+// with Stun Gun (eight chances, back spins that draw new game plans) beside them.
+func oliveira(int seeds, int generations, int horizon, c_string task)
+{
+    Arm arms[3] = {
+        Arm { .name = "random search", .mode = Mode::Discard, .random = 1 },
+        Arm { .name = "Oliveira", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .bold = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .chances = 8, .pairs = 2, .leaps = 3 },
+        Arm { .name = "Stun Gun", .mode = Mode::Discard, .meta_lr = 0.04, .fresh = 1, .plan = 1, .coaches = 1, .hard = 1, .ko_boost = 1, .boldest = 1024, .ko_margin = 0.005, .ko_scale = 0.0025, .bold = 1, .chances = 8, .pairs = 2, .spins = 3 },
+    };
+
+    bench_arms(arms, 3, 1, seeds, generations, horizon, task);
 }

@@ -50,11 +50,19 @@ static func usage()
     printf("octagon bold [seeds] [generations] [horizon] [eq]         ES all hard, and the same with a KO making it bolder\n");
     printf("octagon rehearse [seeds] [generations] [horizon] [eq] the bold gym, and the same with image training\n");
     printf("octagon calibrate [seeds] [generations] [horizon] [eq] image training, and the same learning from real fights\n");
+    printf("octagon random [seeds] [generations] [horizon] [eq]  the bold gym against random search, same knobs and budget\n");
+    printf("octagon scout [seeds] [generations] [horizon] [eq]   random search against scouting it half and training the best in the gym\n");
+    printf("octagon talent [seeds] [generations] [horizon] [eq]  random search against finding talent (the body) and training skills in the gym\n");
+    printf("octagon knockout [seeds] [generations] [horizon] [eq] the bold gym, and the same where a KO is worth far more\n");
+    printf("octagon steady [seeds] [generations] [horizon] [eq]  the sized KO gym, and the same with no title fights\n");
+    printf("octagon chances [seeds] [generations] [horizon] [eq] the sized KO gym, and the same with eight chances a generation\n");
+    printf("octagon jumps [seeds] [generations] [horizon] [eq]   the many-chances gym, printing every leap and what changed\n");
+    printf("octagon oliveira [seeds] [generations] [horizon] [eq] Oliveira against random search, Stun Gun beside them\n");
     printf("octagon gradcheck [horizon] [lr x] [window]          does the second's gradient point the right way\n");
     printf("octagon view [seed] [eq]                                  the fluid simulator in a window\n");
     printf("octagon flow [steps] [eq]                                 both As learn the fluid; how well they predict\n");
     printf("octagon race [seed] [eq]                                  the simulator and every predictor, side by side\n");
-    printf("octagon watch [full|ladder] [generations] [horizon] [eq]  a bench drawn as it runs, round after round\n");
+    printf("octagon watch [full|ladder|scout|ko|legends] [generations] [horizon] [eq]  a bench drawn as it runs, round after round\n");
 }
 
 func main(int argc, c_string* argv) -> int
@@ -112,6 +120,38 @@ func main(int argc, c_string* argv) -> int
     else if (strcmp(command, "calibrate") == 0)
     {
         calibrate(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "random") == 0)
+    {
+        random_bench(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "scout") == 0)
+    {
+        scout(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "talent") == 0)
+    {
+        talent(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "knockout") == 0)
+    {
+        knockout(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "steady") == 0)
+    {
+        steady(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "chances") == 0)
+    {
+        chances(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "jumps") == 0)
+    {
+        jumps(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
+    }
+    else if (strcmp(command, "oliveira") == 0)
+    {
+        oliveira(arg(argc, argv, 2, 5), arg(argc, argv, 3, 40), arg(argc, argv, 4, 200), argc > 5 ? argv[5] : "burgers");
     }
     else if (strcmp(command, "gradcheck") == 0)
     {

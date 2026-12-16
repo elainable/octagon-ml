@@ -17,7 +17,7 @@ struct Opt
 }
 
 // how many doubles an Opt is, and how many of them are the optimizer
-#define OPT_WEIGHTS (3 * F_HIDDEN + 4)
+#define OPT_WEIGHTS (3 * F_HIDDEN + 6)
 #define OPT_CORE (3 * F_HIDDEN + 2)
 
 // Adam's running averages for n weights, and how far into its run it is.
